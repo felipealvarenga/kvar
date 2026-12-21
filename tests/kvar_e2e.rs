@@ -1348,7 +1348,7 @@ fn connect_registers_mcp_and_doctor_and_disconnect_preserves_existing_servers()
     );
 
     let oc_cfg: Value = serde_json::from_str(&fs::read_to_string(proj.join("opencode.json"))?)?;
-    assert_eq!(oc_cfg["mcp"]["kvar"]["type"], "local");
+    assert_eq!(oc_cfg["mcp"]["servers"]["kvar"]["type"], "local");
 
     let codex_toml = fs::read_to_string(proj.join(".codex/config.toml"))?;
     assert!(codex_toml.contains(r#"model = "gpt-5""#));

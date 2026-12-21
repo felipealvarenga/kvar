@@ -207,9 +207,12 @@ fn inspect_mcp(
             let p = opencode_config_path(scope, project_dir)?;
             let ok = p.is_file()
                 && read_json_object_or_empty(&p).is_ok_and(|m| {
-                    m.get("mcp")
-                        .and_then(Value::as_object)
-                        .is_some_and(|s| s.contains_key("kvar"))
+                    m.get("mcp").and_then(Value::as_object).is_some_and(|mcp| {
+                        mcp.get("servers")
+                            .and_then(Value::as_object)
+                            .is_some_and(|s| s.contains_key("kvar"))
+                            || mcp.contains_key("kvar")
+                    })
                 });
             Ok((p, ok))
         }
@@ -753,7 +756,7 @@ fn install_agy_mcp(
     let servers = ensure_object_field(&mut root, "mcpServers")?;
     servers.insert(
         "kvar".to_string(),
-        json!({ "command": kvar_bin, "args": ["mcp"] }),
+        json!({ "command": kvar_bin, "args": ["mcp"], "disabled": false }),
     );
     if !dry_run {
         write_json_pretty(&path, &Value::Object(root))?;
@@ -870,10 +873,17 @@ fn install_opencode_mcp(
     let path = opencode_config_path(scope, project_dir)?;
     let mut root = read_json_object_or_empty(&path)?;
     let mcp = ensure_object_field(&mut root, "mcp")?;
-    mcp.insert(
-        "kvar".to_string(),
-        json!({ "type": "local", "command": [kvar_bin, "mcp"] }),
-    );
+    let entry = json!({ "type": "local", "command": [kvar_bin, "mcp"] });
+    let is_legacy_flat = !mcp.contains_key("servers")
+        && mcp
+            .values()
+            .any(|v| v.as_object().is_some_and(|o| o.contains_key("type")));
+    if is_legacy_flat {
+        mcp.insert("kvar".to_string(), entry);
+    } else {
+        let servers = ensure_object_field(mcp, "servers")?;
+        servers.insert("kvar".to_string(), entry);
+    }
     if !dry_run {
         write_json_pretty(&path, &Value::Object(root))?;
     }
@@ -902,6 +912,9 @@ fn uninstall_opencode_mcp(
     let mut root = read_json_object_or_empty(&path)?;
     if let Some(mcp) = root.get_mut("mcp").and_then(Value::as_object_mut) {
         mcp.remove("kvar");
+        if let Some(servers) = mcp.get_mut("servers").and_then(Value::as_object_mut) {
+            servers.remove("kvar");
+        }
     }
     if !dry_run {
         write_json_pretty(&path, &Value::Object(root))?;
