@@ -14,7 +14,7 @@ When you run 2–6 coding terminals on the same repository across **Claude Code,
 - **Resumed sessions** keep coding against assumptions that another agent already reversed.
 - **Parallel edits** overwrite each other's files or edit stale copies after a shell script or human save.
 
-**`kvar`** keeps only **what remains true** — one **5.9 MB** static-feel Rust binary, one local SQLite WAL file, zero cloud, zero background daemon, **~2.9 ms** warm hook latency.
+**`kvar`** keeps only **what remains true** — one **~6 MB** Rust binary (statically linked on Linux), one local SQLite WAL file, zero cloud, zero background daemon, **~2.9 ms** warm hook latency.
 
 ---
 
@@ -26,10 +26,11 @@ When you run 2–6 coding terminals on the same repository across **Claude Code,
 curl -fsSL https://raw.githubusercontent.com/felipealvarenga/kvar/main/install.sh | sh -s -- --connect
 ```
 
-Or inspect/connect in separate steps:
+Or install without auto-connecting first (if `~/.local/bin` isn't on your `PATH` yet, add it or run `~/.local/bin/kvar connect`):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/felipealvarenga/kvar/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
 kvar connect
 kvar doctor
 ```
@@ -126,7 +127,7 @@ For MCP-only clients, add:
                   │                                              │
                   └──────────────────────┬───────────────────────┘
                                          ▼
-                                    kvar (5.9 MB)
+                                    kvar (~6 MB)
                              Sync CLI/hooks · Stdio MCP
                                          │
                                          ▼

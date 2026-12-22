@@ -10,7 +10,7 @@ for arg in "$@"; do
     --connect) RUN_CONNECT=1 ;;
     -h|--help)
       echo "Usage: install.sh [--connect]"
-      echo "Env:   KVAR_VERSION=v0.1.0  KVAR_INSTALL_DIR=~/.local/bin"
+      echo "Env:   KVAR_VERSION=v0.1.1  KVAR_INSTALL_DIR=~/.local/bin"
       exit 0
       ;;
     *)
@@ -31,8 +31,8 @@ ARCH=$(uname -m)
 case "$OS" in
   Linux)
     case "$ARCH" in
-      x86_64|amd64) TARGET="x86_64-unknown-linux-gnu" ;;
-      aarch64|arm64) TARGET="aarch64-unknown-linux-gnu" ;;
+      x86_64|amd64) TARGET="x86_64-unknown-linux-musl" ;;
+      aarch64|arm64) TARGET="aarch64-unknown-linux-musl" ;;
       *) echo "kvar: unsupported Linux architecture: $ARCH" >&2; exit 1 ;;
     esac
     ;;
@@ -113,14 +113,22 @@ mv -f "$STAGE" "${INSTALL_DIR}/kvar"
 
 echo "Installed kvar ${TAG} to ${INSTALL_DIR}/kvar"
 
+ON_PATH=0
 case ":${PATH}:" in
-  *":${INSTALL_DIR}:"*) ;;
-  *) echo "Add to PATH: export PATH=\"${INSTALL_DIR}:\$PATH\"" ;;
+  *":${INSTALL_DIR}:"*) ON_PATH=1 ;;
 esac
+
+if [ "$ON_PATH" -eq 0 ]; then
+  echo ""
+  echo "${INSTALL_DIR} is not on your PATH yet. Add it with:"
+  echo "  export PATH=\"${INSTALL_DIR}:\$PATH\""
+fi
 
 if [ "$RUN_CONNECT" -eq 1 ]; then
   "${INSTALL_DIR}/kvar" connect
   "${INSTALL_DIR}/kvar" doctor
-else
+elif [ "$ON_PATH" -eq 1 ]; then
   echo "Next: run 'kvar connect' to wire your local coding harnesses."
+else
+  echo "Next: run '${INSTALL_DIR}/kvar connect' (or add ${INSTALL_DIR} to PATH first)."
 fi
