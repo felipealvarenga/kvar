@@ -46,6 +46,12 @@ kvar doctor
 
 </details>
 
+To upgrade later (verifies SHA-256, swaps atomically, and refreshes hooks):
+
+```bash
+kvar update
+```
+
 `kvar connect` auto-detects installed harnesses and wires both **stdio MCP** and **lifecycle hooks** cleanly (preserving symlinks, JSONC comments, existing hook groups, and existing MCP servers). Pass a specific harness such as `kvar connect codex` to configure one explicitly.
 
 ---
