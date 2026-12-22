@@ -9,6 +9,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use kvar::hooks::{
     ConnectOptions, Harness, HookEvent, InstallScope, connect_harnesses,
     default_fail_open_response, diagnose_harnesses, disconnect_harnesses, handle_hook_event,
+    pre_tool_needs_no_guard,
 };
 use kvar::mcp::serve_stdio;
 use kvar::topics::{
@@ -400,6 +401,13 @@ fn handle_hook_cmd(db_path: &Path, harness_raw: &str, event_raw: &str) {
     let _ = io::stdin()
         .take(MAX_HOOK_STDIN_BYTES)
         .read_to_string(&mut stdin_raw);
+
+    if ev == HookEvent::PreTool && pre_tool_needs_no_guard(h, &stdin_raw) {
+        if let Some(fallback) = default_fail_open_response(Some(h), Some(ev)) {
+            println!("{fallback}");
+        }
+        return;
+    }
 
     let result = TopicStore::open_for_hook(db_path)
         .map_err(kvar::hooks::HookError::from)

@@ -18,7 +18,7 @@ use crate::db::{
 use crate::secrets;
 
 use self::poll::{
-    PollContext, PreEditSession, SingleTopicPlan, build_bootstrap_packet_tx,
+    GuardKind, PollContext, PreEditSession, SingleTopicPlan, build_bootstrap_packet_tx,
     commit_pre_edit_pending_tx, commit_prompt_commits_tx, plan_single_topic_tx,
     scan_pre_edit_topic,
 };
@@ -55,6 +55,7 @@ pub(super) const MAX_BOOTSTRAP_EXTRAS_BYTES: usize = 3_000;
 pub(super) const MAX_DELTA_BYTES: usize = 2_400;
 pub(super) const MAX_DELTA_ENTRIES: usize = 16;
 pub(super) const MAX_HASH_FILE_BYTES: u64 = 4 * 1024 * 1024;
+pub(super) const MAX_COMMIT_GUARD_PATHS: usize = 256;
 pub(super) const ACTIVE_SIBLING_WINDOW_SECS: i64 = 15 * 60;
 pub(super) const ACTIVE_EDIT_WINDOW_SECS: i64 = 10 * 60;
 pub(super) const DEFAULT_RECENT_TURNS: usize = 3;
@@ -647,19 +648,69 @@ impl TopicStore {
         cwd: &str,
         edit_paths: &[String],
     ) -> Result<Option<String>, TopicError> {
-        if topics.is_empty() || edit_paths.is_empty() {
+        if edit_paths.is_empty() {
+            return Ok(None);
+        }
+        self.run_guard(
+            topics,
+            session_id,
+            harness,
+            cwd,
+            GuardKind::Edit,
+            edit_paths,
+        )
+    }
+
+    /// Check right before `git commit` runs for unseen state changes or sibling edits overlapping staged or own-edited files.
+    pub fn check_pre_commit(
+        &self,
+        topics: &[TopicSubscription],
+        session_id: &str,
+        harness: &str,
+        cwd: &str,
+        staged_paths: &[String],
+    ) -> Result<Option<String>, TopicError> {
+        self.run_guard(
+            topics,
+            session_id,
+            harness,
+            cwd,
+            GuardKind::Commit,
+            staged_paths,
+        )
+    }
+
+    fn run_guard(
+        &self,
+        topics: &[TopicSubscription],
+        session_id: &str,
+        harness: &str,
+        cwd: &str,
+        guard: GuardKind,
+        guard_paths: &[String],
+    ) -> Result<Option<String>, TopicError> {
+        if topics.is_empty() {
             return Ok(None);
         }
         let checkout_root = detect_checkout_root_string(Path::new(cwd));
         let branch = detect_git_branch(Path::new(cwd));
         let mut precomputed_hashes: HashMap<String, FileHashResult> = HashMap::new();
-        for path in edit_paths {
-            precomputed_hashes
-                .entry(path.clone())
-                .or_insert_with(|| hash_workspace_file(&checkout_root, path));
+        if guard == GuardKind::Edit {
+            for path in guard_paths {
+                precomputed_hashes
+                    .entry(path.clone())
+                    .or_insert_with(|| hash_workspace_file(&checkout_root, path));
+            }
         }
 
-        let now = unix_now();
+        let sess = PreEditSession {
+            session_id,
+            harness,
+            cwd,
+            checkout_root: &checkout_root,
+            branch: &branch,
+            now: unix_now(),
+        };
         let mut conn = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
         let read_tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let mut pending = Vec::new();
@@ -667,11 +718,10 @@ impl TopicStore {
             if let Some(p) = scan_pre_edit_topic(
                 &read_tx,
                 sub,
-                session_id,
-                &checkout_root,
-                edit_paths,
+                &sess,
+                guard,
+                guard_paths,
                 &precomputed_hashes,
-                now,
             )? {
                 pending.push(p);
             }
@@ -683,18 +733,7 @@ impl TopicStore {
         }
 
         let write_tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        commit_pre_edit_pending_tx(
-            &write_tx,
-            &PreEditSession {
-                session_id,
-                harness,
-                cwd,
-                checkout_root: &checkout_root,
-                branch: &branch,
-                now,
-            },
-            &pending,
-        )?;
+        commit_pre_edit_pending_tx(&write_tx, &sess, &pending)?;
         write_tx.commit()?;
 
         let sections: Vec<&str> = pending.iter().map(|p| p.rendered.as_str()).collect();

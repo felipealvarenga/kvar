@@ -2,6 +2,7 @@ mod install;
 mod parse;
 
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use serde_json::{Map, Value, json};
 use thiserror::Error;
@@ -9,9 +10,11 @@ use thiserror::Error;
 use crate::topics::{FileTouch, PublishTurnRequest, SubscriptionMode, TopicError, TopicStore};
 
 use self::parse::{
-    extract_explicit_files_array, extract_tool_file_touches, parse_agy_transcript_last_turn,
-    parse_claude_transcript_last_turn,
+    extract_explicit_files_array, extract_tool_file_touches, is_git_commit_tool_call,
+    parse_agy_transcript_last_turn, parse_claude_transcript_last_turn,
 };
+
+const MAX_STAGED_PATHS: usize = 256;
 
 pub use self::install::{
     ConnectOptions, HarnessDiagnosis, InstallReport, InstallScope, connect_harnesses,
@@ -225,7 +228,27 @@ fn handle_opencode_prompt(
     }
 }
 
-fn evaluate_pre_edit(
+/// Report whether a pre-tool payload is neither an edit nor a `git commit`, so the hook can skip opening the store.
+pub fn pre_tool_needs_no_guard(harness: Harness, stdin_raw: &str) -> bool {
+    let Ok(payload) = serde_json::from_str::<Value>(stdin_raw) else {
+        return false;
+    };
+    let Some(cwd) = extract_cwd(&payload) else {
+        return false;
+    };
+    edit_paths_for_tool(harness, &payload, &cwd).is_empty()
+        && !is_git_commit_tool_call(harness, &payload)
+}
+
+fn edit_paths_for_tool(harness: Harness, payload: &Value, cwd: &str) -> Vec<String> {
+    extract_tool_file_touches(harness, payload, cwd)
+        .into_iter()
+        .filter(|t| t.op == "edit")
+        .map(|t| t.path)
+        .collect()
+}
+
+fn evaluate_pre_tool(
     store: &TopicStore,
     harness: Harness,
     payload: &Value,
@@ -233,21 +256,45 @@ fn evaluate_pre_edit(
     let Some(cwd) = extract_cwd(payload) else {
         return Ok(None);
     };
-    let edit_paths: Vec<String> = extract_tool_file_touches(harness, payload, &cwd)
-        .into_iter()
-        .filter(|t| t.op == "edit")
-        .map(|t| t.path)
-        .collect();
-    if edit_paths.is_empty() {
+    let edit_paths = edit_paths_for_tool(harness, payload, &cwd);
+    let is_commit = edit_paths.is_empty() && is_git_commit_tool_call(harness, payload);
+    if edit_paths.is_empty() && !is_commit {
         return Ok(None);
     }
     let subs = store.resolve_topics_for_cwd(Path::new(&cwd))?;
     let session_id = prefixed_session_id(harness, payload);
+    if is_commit {
+        let staged = staged_paths(&cwd);
+        return Ok(store.check_pre_commit(&subs, &session_id, harness.as_str(), &cwd, &staged)?);
+    }
     Ok(store.check_pre_edit(&subs, &session_id, harness.as_str(), &cwd, &edit_paths)?)
 }
 
+fn staged_paths(cwd: &str) -> Vec<String> {
+    let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["diff", "--cached", "--name-only", "-z"])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .take(MAX_STAGED_PATHS)
+        .map(ToString::to_string)
+        .collect()
+}
+
 fn handle_agy_pre_tool(store: &TopicStore, payload: &Value) -> Result<Option<String>, HookError> {
-    match evaluate_pre_edit(store, Harness::Agy, payload)? {
+    match evaluate_pre_tool(store, Harness::Agy, payload)? {
         None => Ok(Some(json!({ "decision": "allow" }).to_string())),
         Some(reason) => Ok(Some(
             json!({ "decision": "deny", "reason": reason }).to_string(),
@@ -260,7 +307,7 @@ fn handle_claude_codex_pre_tool(
     harness: Harness,
     payload: &Value,
 ) -> Result<Option<String>, HookError> {
-    match evaluate_pre_edit(store, harness, payload)? {
+    match evaluate_pre_tool(store, harness, payload)? {
         None => Ok(None),
         Some(reason) => Ok(Some(
             json!({
@@ -279,7 +326,7 @@ fn handle_opencode_pre_tool(
     store: &TopicStore,
     payload: &Value,
 ) -> Result<Option<String>, HookError> {
-    match evaluate_pre_edit(store, Harness::Opencode, payload)? {
+    match evaluate_pre_tool(store, Harness::Opencode, payload)? {
         None => Ok(Some("{}".to_string())),
         Some(reason) => Ok(Some(json!({ "block": true, "reason": reason }).to_string())),
     }

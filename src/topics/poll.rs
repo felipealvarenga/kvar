@@ -15,9 +15,31 @@ use super::store::{
 };
 use super::{
     ACTIVE_EDIT_WINDOW_SECS, BootstrapPacket, DEFAULT_RECALL_HITS, DEFAULT_RECENT_TURNS,
-    FileConflict, MAX_DELTA_ENTRIES, SessionPresence, StateSlot, SubscriptionMode, TopicEntry,
-    TopicError, TopicSubscription,
+    FileConflict, MAX_COMMIT_GUARD_PATHS, MAX_DELTA_ENTRIES, SessionPresence, StateSlot,
+    SubscriptionMode, TopicEntry, TopicError, TopicSubscription,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GuardKind {
+    Edit,
+    Commit,
+}
+
+impl GuardKind {
+    const fn title(self) -> &'static str {
+        match self {
+            Self::Edit => "PRE-EDIT GUARD",
+            Self::Commit => "PRE-COMMIT GUARD",
+        }
+    }
+
+    const fn action(self) -> &'static str {
+        match self {
+            Self::Edit => "editing",
+            Self::Commit => "committing",
+        }
+    }
+}
 
 pub(super) struct PollContext<'a> {
     pub(super) session_id: &'a str,
@@ -389,12 +411,12 @@ pub(super) struct PreEditPending {
 pub(super) fn scan_pre_edit_topic(
     conn: &Connection,
     sub: &TopicSubscription,
-    session_id: &str,
-    checkout_root: &str,
-    edit_paths: &[String],
+    sess: &PreEditSession<'_>,
+    guard: GuardKind,
+    guard_paths: &[String],
     precomputed_hashes: &HashMap<String, FileHashResult>,
-    now: i64,
 ) -> Result<Option<PreEditPending>, TopicError> {
+    let (session_id, checkout_root, now) = (sess.session_id, sess.checkout_root, sess.now);
     let Ok(topic) = normalize_topic(&sub.topic) else {
         return Ok(None);
     };
@@ -418,6 +440,16 @@ pub(super) fn scan_pre_edit_topic(
         .optional()?;
     let (last_seen_seq, last_pre_edit_seq) = session_row.unwrap_or((0, 0));
     let warn_cursor = last_seen_seq.max(last_pre_edit_seq);
+
+    let commit_paths;
+    let edit_paths = match guard {
+        GuardKind::Edit => guard_paths,
+        GuardKind::Commit => {
+            commit_paths =
+                with_session_edited_paths_tx(conn, &topic, session_id, checkout_root, guard_paths)?;
+            commit_paths.as_slice()
+        }
+    };
 
     let conflicts =
         detect_pre_edit_conflicts_tx(conn, &topic, session_id, checkout_root, edit_paths, now)?;
@@ -458,8 +490,8 @@ pub(super) fn scan_pre_edit_topic(
         return Ok(None);
     }
 
-    let mut out = format!("PRE-EDIT GUARD ({topic})");
-    append_conflicts_section(&mut out, &conflicts, now);
+    let mut out = format!("{} ({topic})", guard.title());
+    append_conflicts_section(&mut out, &conflicts, now, guard.action());
     append_drift_section(&mut out, &drift_warnings);
     append_invalidated_section(&mut out, &invalidated);
     append_challenges_section(&mut out, &challenges);
@@ -630,6 +662,35 @@ fn detect_pre_edit_drift_readonly(
         }
     }
     Ok((warnings, commits))
+}
+
+fn with_session_edited_paths_tx(
+    conn: &Connection,
+    topic: &str,
+    session_id: &str,
+    checkout_root: &str,
+    staged_paths: &[String],
+) -> Result<Vec<String>, rusqlite::Error> {
+    let cap = i64::try_from(MAX_COMMIT_GUARD_PATHS).unwrap_or(256);
+    let mut stmt = conn.prepare(
+        "SELECT path FROM topic_session_files
+         WHERE session_id = ?1 AND topic = ?2 AND checkout_root = ?3 AND edit_version > 0
+         ORDER BY last_edit_at DESC
+         LIMIT ?4",
+    )?;
+    let own_edits = stmt
+        .query_map(params![session_id, topic, checkout_root, cap], |r| {
+            r.get::<_, String>(0)
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut seen = HashSet::new();
+    Ok(staged_paths
+        .iter()
+        .cloned()
+        .chain(own_edits)
+        .filter(|p| seen.insert(p.clone()))
+        .take(MAX_COMMIT_GUARD_PATHS)
+        .collect())
 }
 
 fn detect_pre_edit_conflicts_tx(

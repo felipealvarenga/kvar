@@ -1,6 +1,7 @@
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::thread;
 
 use kvar::hooks::{
@@ -623,6 +624,7 @@ fn installer_preserves_symlinks_hook_groups_jsonc_quoted_paths_and_codex_toml()
         serde_json::from_str(&fs::read_to_string(proj.join(".claude/settings.json"))?)?;
     let pre_str = claude_after["hooks"]["PreToolUse"].to_string();
     assert!(pre_str.contains("/usr/local/bin/my-linter"));
+    assert!(pre_str.contains("NotebookEdit|Bash"));
     assert!(pre_str.contains("'/tmp/my kvar dir/kvar' hook claude pre-tool"));
 
     let oc_cfg: Value = serde_json::from_str(&fs::read_to_string(proj.join("opencode.json"))?)?;
@@ -770,5 +772,350 @@ fn multi_process_concurrent_init_and_writes_stay_consistent()
     let store = TopicStore::open(&db_path)?;
     let entries = store.read_since("race-999999", 0, 50)?;
     assert_eq!(entries.len(), 30);
+    Ok(())
+}
+
+fn run_hook_binary(
+    state_dir: &Path,
+    harness: &str,
+    event: &str,
+    payload: &Value,
+) -> Result<Output, Box<dyn std::error::Error>> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kvar"))
+        .arg("--state")
+        .arg(state_dir)
+        .args(["hook", harness, event])
+        .env_remove("KVAR_TOPICS")
+        .env_remove("KVAR_STATE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or("missing hook stdin")?
+        .write_all(payload.to_string().as_bytes())?;
+    Ok(child.wait_with_output()?)
+}
+
+fn assert_silent(out: &Output, context: &str) {
+    assert!(out.status.success(), "{context}: exit {:?}", out.status);
+    assert!(
+        out.stdout.is_empty(),
+        "{context}: unexpected stdout {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "{context}: unexpected stderr {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn commit_payload(session: &str, cwd: &str) -> Value {
+    json!({
+        "session_id": session,
+        "cwd": cwd,
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "git add -A && git commit -m 'test: cover refund rounding'" }
+    })
+}
+
+struct PausedSessionB {
+    _tmp: TempDir,
+    state_dir: PathBuf,
+    repo: PathBuf,
+    cwd: String,
+    topic: String,
+}
+
+fn pause_session_b_after_editing_refunds_test() -> Result<PausedSessionB, Box<dyn std::error::Error>>
+{
+    let tmp = TempDir::new()?;
+    let state_dir = tmp.path().join("state");
+    let repo = tmp.path().join("billing");
+    make_git_repo(&repo, "feat/refunds")?;
+    fs::write(repo.join("refunds.test.ts"), "test('refund', () => {});\n")?;
+    fs::write(repo.join("README.md"), "# billing\n")?;
+    let cwd = repo.to_string_lossy().into_owned();
+    let topic = infer_auto_topic(&repo).ok_or("expected repo topic")?;
+
+    TopicStore::open(&state_dir.join("kvar.db"))?.upsert_state(&UpsertStateRequest {
+        topic: &topic,
+        slot: "decision:rounding",
+        value: "Round prorated refunds up to integer cents.",
+        status: "active",
+        author_session: "claude:session-a",
+        harness: "claude",
+        cwd: &cwd,
+        authority: StateAuthority::Agent,
+        reason: None,
+    })?;
+
+    let briefing = run_hook_binary(
+        &state_dir,
+        "claude",
+        "user-prompt",
+        &json!({ "session_id": "session-b", "cwd": cwd, "prompt": "Add refund tests" }),
+    )?;
+    assert!(String::from_utf8_lossy(&briefing.stdout).contains("decision:rounding"));
+
+    let edit = run_hook_binary(
+        &state_dir,
+        "claude",
+        "post-tool",
+        &json!({
+            "session_id": "session-b",
+            "cwd": cwd,
+            "tool_name": "Edit",
+            "tool_input": { "file_path": repo.join("refunds.test.ts") }
+        }),
+    )?;
+    assert_silent(&edit, "session B post-tool edit");
+
+    Ok(PausedSessionB {
+        _tmp: tmp,
+        state_dir,
+        repo,
+        cwd,
+        topic,
+    })
+}
+
+#[test]
+fn pre_commit_guard_warns_once_naming_decision_changed_while_session_was_paused()
+-> Result<(), Box<dyn std::error::Error>> {
+    let b = pause_session_b_after_editing_refunds_test()?;
+
+    TopicStore::open(&b.state_dir.join("kvar.db"))?.upsert_state(&UpsertStateRequest {
+        topic: &b.topic,
+        slot: "decision:rounding",
+        value: "Use banker rounding on FX refunds.",
+        status: "active",
+        author_session: "claude:session-a",
+        harness: "claude",
+        cwd: &b.cwd,
+        authority: StateAuthority::Agent,
+        reason: Some("Matches Stripe settlement totals."),
+    })?;
+
+    let unrelated_bash = run_hook_binary(
+        &b.state_dir,
+        "claude",
+        "pre-tool",
+        &json!({
+            "session_id": "session-b",
+            "cwd": b.cwd,
+            "tool_name": "Bash",
+            "tool_input": { "command": "git status && git log --grep commit" }
+        }),
+    )?;
+    assert_silent(&unrelated_bash, "non-commit Bash command");
+
+    let first = run_hook_binary(
+        &b.state_dir,
+        "claude",
+        "pre-tool",
+        &commit_payload("session-b", &b.cwd),
+    )?;
+    assert!(first.status.success());
+    assert_eq!(String::from_utf8_lossy(&first.stderr), "");
+    let response: Value = serde_json::from_slice(&first.stdout)?;
+    let hook_output = &response["hookSpecificOutput"];
+    assert_eq!(hook_output["hookEventName"], "PreToolUse");
+    assert_eq!(hook_output["permissionDecision"], "deny");
+    let warning = hook_output["permissionDecisionReason"]
+        .as_str()
+        .ok_or("expected warning text")?;
+    assert!(warning.contains("PRE-COMMIT GUARD"), "{warning}");
+    assert!(warning.contains("INVALIDATED"), "{warning}");
+    assert!(warning.contains("decision:rounding NOW"), "{warning}");
+    assert!(
+        warning.contains("Use banker rounding on FX refunds."),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("WAS (#1): Round prorated refunds up to integer cents."),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("REASON: Matches Stripe settlement totals."),
+        "{warning}"
+    );
+
+    let retry = run_hook_binary(
+        &b.state_dir,
+        "claude",
+        "pre-tool",
+        &commit_payload("session-b", &b.cwd),
+    )?;
+    assert_silent(&retry, "second commit attempt after delivered warning");
+    Ok(())
+}
+
+#[test]
+fn pre_commit_guard_is_silent_when_sibling_only_edited_unrelated_readme()
+-> Result<(), Box<dyn std::error::Error>> {
+    let b = pause_session_b_after_editing_refunds_test()?;
+
+    let sibling_edit = run_hook_binary(
+        &b.state_dir,
+        "claude",
+        "post-tool",
+        &json!({
+            "session_id": "session-a",
+            "cwd": b.cwd,
+            "tool_name": "Edit",
+            "tool_input": { "file_path": b.repo.join("README.md") }
+        }),
+    )?;
+    assert_silent(&sibling_edit, "session A post-tool edit");
+    let sibling_stop = run_hook_binary(
+        &b.state_dir,
+        "claude",
+        "stop",
+        &json!({
+            "session_id": "session-a",
+            "cwd": b.cwd,
+            "prompt": "Document the refund flow",
+            "last_assistant_message": "Updated README.md with the refund flow overview.",
+            "files": [{ "path": "README.md", "op": "edit" }]
+        }),
+    )?;
+    assert_silent(&sibling_stop, "session A stop");
+
+    let commit = run_hook_binary(
+        &b.state_dir,
+        "claude",
+        "pre-tool",
+        &commit_payload("session-b", &b.cwd),
+    )?;
+    assert_silent(&commit, "commit after unrelated sibling README edit");
+    Ok(())
+}
+
+#[test]
+fn pre_commit_guard_flags_staged_and_own_files_overlapping_sibling_edits_once()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let state_dir = tmp.path().join("state");
+    let repo = tmp.path().join("billing");
+    fs::create_dir_all(&repo)?;
+    let init = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["init", "-q"])
+        .output()?;
+    assert!(init.status.success(), "git init failed");
+    fs::write(repo.join("proration.ts"), "export const a = 1;\n")?;
+    fs::write(repo.join("credits.ts"), "export const b = 1;\n")?;
+    fs::write(repo.join("README.md"), "# billing\n")?;
+    let cwd = repo.to_string_lossy().into_owned();
+
+    for (session, file) in [
+        ("session-b", "credits.ts"),
+        ("session-a", "credits.ts"),
+        ("session-a", "proration.ts"),
+        ("session-a", "README.md"),
+    ] {
+        let edit = run_hook_binary(
+            &state_dir,
+            "claude",
+            "post-tool",
+            &json!({
+                "session_id": session,
+                "cwd": cwd,
+                "tool_name": "Write",
+                "tool_input": { "file_path": repo.join(file) }
+            }),
+        )?;
+        assert_silent(&edit, "post-tool edit");
+    }
+
+    let add = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["add", "proration.ts"])
+        .output()?;
+    assert!(add.status.success(), "git add failed");
+
+    let first = run_hook_binary(
+        &state_dir,
+        "claude",
+        "pre-tool",
+        &json!({
+            "session_id": "session-b",
+            "cwd": cwd,
+            "tool_name": "Bash",
+            "tool_input": { "command": "git commit -m 'feat: proration'" }
+        }),
+    )?;
+    assert!(first.status.success());
+    let warning = String::from_utf8_lossy(&first.stdout).into_owned();
+    assert!(warning.contains("PRE-COMMIT GUARD"), "{warning}");
+    assert!(warning.contains("CONFLICT"), "{warning}");
+    assert!(warning.contains("- proration.ts: edited by claude:sessio"));
+    assert!(warning.contains("- credits.ts: edited by claude:sessio"));
+    assert!(warning.contains("before committing"), "{warning}");
+    assert!(!warning.contains("README.md"), "{warning}");
+
+    let retry = run_hook_binary(
+        &state_dir,
+        "claude",
+        "pre-tool",
+        &json!({
+            "session_id": "session-b",
+            "cwd": cwd,
+            "tool_name": "Bash",
+            "tool_input": { "command": "git commit -m 'feat: proration'" }
+        }),
+    )?;
+    assert_silent(&retry, "second commit attempt after conflict warning");
+    Ok(())
+}
+
+#[test]
+fn pre_commit_guard_fails_open_on_broken_store_and_malformed_payload()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let state_dir = tmp.path().join("state");
+    let repo = tmp.path().join("billing");
+    make_git_repo(&repo, "main")?;
+    let cwd = repo.to_string_lossy().into_owned();
+    fs::create_dir_all(&state_dir)?;
+    fs::write(state_dir.join("kvar.db"), "this is not a sqlite database")?;
+
+    let claude = run_hook_binary(
+        &state_dir,
+        "claude",
+        "pre-tool",
+        &commit_payload("session-b", &cwd),
+    )?;
+    assert!(claude.status.success());
+    assert_eq!(String::from_utf8_lossy(&claude.stdout), "");
+
+    let agy = run_hook_binary(
+        &state_dir,
+        "agy",
+        "pre-tool",
+        &json!({
+            "conversationId": "a1",
+            "workspacePaths": [cwd],
+            "toolCall": { "name": "run_command", "args": { "CommandLine": "git commit -m wip" } }
+        }),
+    )?;
+    assert!(agy.status.success());
+    let agy_response: Value = serde_json::from_slice(&agy.stdout)?;
+    assert_eq!(agy_response["decision"], "allow");
+
+    let malformed = run_hook_binary(
+        &state_dir,
+        "claude",
+        "pre-tool",
+        &json!({ "session_id": "session-b", "cwd": cwd, "tool_name": "Bash", "tool_input": "git commit" }),
+    )?;
+    assert_silent(&malformed, "malformed tool_input");
     Ok(())
 }

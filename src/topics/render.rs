@@ -60,7 +60,7 @@ pub(super) fn render_bootstrap_markdown(
         packet.topic, packet.latest_seq, sib_count
     );
 
-    append_conflicts_section(&mut out, &packet.conflicts, now);
+    append_conflicts_section(&mut out, &packet.conflicts, now, "editing");
     append_state_section(&mut out, &packet.state);
 
     let mut extras = String::new();
@@ -86,16 +86,24 @@ pub(super) fn render_bootstrap_markdown(
     out.trim_end().to_string()
 }
 
-pub(super) fn append_conflicts_section(out: &mut String, conflicts: &[FileConflict], now: i64) {
+pub(super) fn append_conflicts_section(
+    out: &mut String,
+    conflicts: &[FileConflict],
+    now: i64,
+    action: &str,
+) {
     if conflicts.is_empty() {
         return;
     }
-    out.push_str("\nCONFLICT (sibling edited same file recently; re-read before editing)\n");
+    let _ = writeln!(
+        out,
+        "\nCONFLICT (sibling edited same file recently; re-read before {action})"
+    );
     for c in conflicts {
         let age = format_age(now.saturating_sub(c.other_updated_at));
         let _ = writeln!(
             out,
-            "- {}: edited by {} ({age} ago) in this checkout. Re-read {} before editing.",
+            "- {}: edited by {} ({age} ago) in this checkout. Re-read {} before {action}.",
             c.path,
             short_author(&c.other_session),
             c.path
@@ -246,7 +254,7 @@ fn append_recent_section(out: &mut String, topic: &str, recent: &[TopicEntry]) {
 
 pub(super) fn render_delta_budgeted(plan: &DeltaPlan, budget: usize, now: i64) -> (String, i64) {
     let mut out = String::new();
-    append_conflicts_section(&mut out, &plan.conflicts, now);
+    append_conflicts_section(&mut out, &plan.conflicts, now, "editing");
 
     let mut invalidated = Vec::new();
     let mut challenges = Vec::new();

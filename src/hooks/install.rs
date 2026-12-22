@@ -261,12 +261,12 @@ fn install_hooks(
             strip_kvar_claude_style(hooks);
             let (pre_matcher, post_matcher) = if harness == Harness::Claude {
                 (
-                    "Edit|Write|MultiEdit|NotebookEdit",
+                    "Edit|Write|MultiEdit|NotebookEdit|Bash",
                     "Read|Edit|Write|MultiEdit|NotebookEdit|mcp__.*context_set|mcp__.*context_post",
                 )
             } else {
                 (
-                    "edit|write|apply_patch|patch",
+                    "edit|write|apply_patch|patch|Bash|bash|shell",
                     "read|edit|write|apply_patch|patch|.*context_set|.*context_post",
                 )
             };
@@ -301,7 +301,7 @@ fn install_hooks(
                 ],
                 "PreToolUse": [
                     {
-                        "matcher": "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file",
+                        "matcher": "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|run_command",
                         "hooks": [{ "type": "command", "command": hook_cmd(kvar_bin, Harness::Agy, "pre-tool"), "timeout": 5 }]
                     }
                 ],
@@ -1012,8 +1012,9 @@ export default Plugin.define({
 
     const preToolReg = await ctx.tool.hook("before", (event) => {
       const toolName = asString(event.tool).toLowerCase();
-      if (!["edit", "write", "patch", "apply_patch"].includes(toolName)) return;
       const args = (event.args ?? {}) as Record<string, unknown>;
+      const isCommit = toolName === "bash" && /\bgit\b[\s\S]*\bcommit\b/.test(asString(args.command));
+      if (!isCommit && !["edit", "write", "patch", "apply_patch"].includes(toolName)) return;
       const res = callKvar("pre-tool", {
         session_id: event.sessionID,
         cwd: defaultCwd,
@@ -1021,7 +1022,7 @@ export default Plugin.define({
         args,
       });
       if (res.block === true) {
-        const reason = asString(res.reason) || "kvar pre-edit guard triggered";
+        const reason = asString(res.reason) || "kvar pre-tool guard triggered";
         return { error: reason };
       }
     });

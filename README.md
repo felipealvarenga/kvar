@@ -96,6 +96,17 @@ CONFLICT (sibling edited same file recently; re-read before editing)
 ```
 Silent when clean; warns once per file version so your agent never loops.
 
+### 4. Terminal 2 runs `git commit` after Terminal 1 changed a rule it never re-synced
+```text
+PRE-COMMIT GUARD (billing-a2cf78)
+
+INVALIDATED (supersedes what you saw earlier)
+- decision:rounding NOW [agent, claude:77322b #15]: Use banker rounding on FX refunds.
+  WAS (#9): Round prorated refunds up to integer cents.
+  REASON: Matches Stripe settlement totals across EUR/BRL invoices.
+```
+The first `git commit` attempt is held back with this notice, even if the session only touched `refunds.test.ts` and never wrote again; the retry goes through. It also flags staged or session-edited files a sibling edited more recently. A sibling editing an unrelated `README.md` produces no output at all.
+
 ---
 
 ## Supported Harnesses
@@ -121,7 +132,7 @@ For MCP-only clients, add:
 }
 ```
 
-> **Note:** Universal MCP clients get shared working context (`context_sync`, `context_set`, `context_post`, `context_read`, `context_search`, `context_list`). Native hooks add automatic prompt briefings, turn capture, and the `PreToolUse` edit guard.
+> **Note:** Universal MCP clients get shared working context (`context_sync`, `context_set`, `context_post`, `context_read`, `context_search`, `context_list`). Native hooks add automatic prompt briefings, turn capture, and the `PreToolUse` edit and `git commit` guards. Re-run `kvar connect` after upgrading so the shell-tool matcher for the commit guard is installed.
 
 ---
 

@@ -47,22 +47,7 @@ pub(super) fn extract_tool_file_touches(
     if !explicit.is_empty() {
         return explicit;
     }
-    let (tool_name, args) = match harness {
-        Harness::Agy => {
-            let tc = payload.get("toolCall");
-            let name = tc
-                .and_then(|v| v.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let a = tc.and_then(|v| v.get("args"));
-            (name, a)
-        }
-        Harness::Claude | Harness::Codex | Harness::Opencode => {
-            let name = first_str(payload, &["tool_name", "tool", "name"]).unwrap_or("");
-            let a = payload.get("tool_input").or_else(|| payload.get("args"));
-            (name, a)
-        }
-    };
+    let (tool_name, args) = tool_name_and_args(harness, payload);
     let Some(op) = classify_tool_op(tool_name) else {
         return Vec::new();
     };
@@ -101,6 +86,86 @@ pub(super) fn extract_tool_file_touches(
         }
     }
     dedupe_file_touches(out)
+}
+
+fn tool_name_and_args(harness: Harness, payload: &Value) -> (&str, Option<&Value>) {
+    match harness {
+        Harness::Agy => {
+            let tc = payload.get("toolCall");
+            let name = tc
+                .and_then(|v| v.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            (name, tc.and_then(|v| v.get("args")))
+        }
+        Harness::Claude | Harness::Codex | Harness::Opencode => {
+            let name = first_str(payload, &["tool_name", "tool", "name"]).unwrap_or("");
+            (
+                name,
+                payload.get("tool_input").or_else(|| payload.get("args")),
+            )
+        }
+    }
+}
+
+pub(super) fn is_git_commit_tool_call(harness: Harness, payload: &Value) -> bool {
+    let (tool_name, args) = tool_name_and_args(harness, payload);
+    if classify_tool_op(tool_name).is_some() {
+        return false;
+    }
+    let Some(args_obj) = args.and_then(Value::as_object) else {
+        return false;
+    };
+    ["command", "cmd", "CommandLine"]
+        .iter()
+        .filter_map(|key| args_obj.get(*key))
+        .any(|val| match val {
+            Value::String(s) => is_git_commit_command(s),
+            Value::Array(parts) => {
+                let joined = parts
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                is_git_commit_command(&joined)
+            }
+            _ => false,
+        })
+}
+
+fn is_git_commit_command(command: &str) -> bool {
+    command
+        .split(['\n', ';', '&', '|', '(', ')'])
+        .any(segment_is_git_commit)
+}
+
+fn segment_is_git_commit(segment: &str) -> bool {
+    let mut tokens = segment
+        .split_whitespace()
+        .skip_while(|t| is_env_assignment(t) || matches!(*t, "sudo" | "command" | "exec" | "time"));
+    let Some(bin) = tokens.next() else {
+        return false;
+    };
+    if bin != "git" && !bin.ends_with("/git") {
+        return false;
+    }
+    while let Some(tok) = tokens.next() {
+        if matches!(
+            tok,
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace"
+        ) {
+            let _ = tokens.next();
+        } else if !tok.starts_with('-') {
+            return tok == "commit";
+        }
+    }
+    false
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    token.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
 }
 
 fn extract_patch_paths(patch_text: &str, cwd: &str) -> Vec<String> {
@@ -399,4 +464,32 @@ fn dedupe_file_touches(touches: Vec<FileTouch>) -> Vec<FileTouch> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_git_commit_command;
+
+    #[test]
+    fn git_commit_detection_matches_real_commits_only() {
+        for cmd in [
+            "git commit -m 'fix: rounding'",
+            "git add -A && git commit -m wip",
+            "cd billing; GIT_AUTHOR_NAME=x git -c user.name=x commit --amend",
+            "/usr/bin/git -C ../repo commit -am msg",
+            "cargo test\ngit commit -m done",
+        ] {
+            assert!(is_git_commit_command(cmd), "expected commit: {cmd}");
+        }
+        for cmd in [
+            "git status",
+            "git log --grep commit",
+            "git commit-tree HEAD^{tree}",
+            "git show commit",
+            "echo git commit",
+            "cat docs/git-commit.md",
+        ] {
+            assert!(!is_git_commit_command(cmd), "unexpected commit: {cmd}");
+        }
+    }
 }
