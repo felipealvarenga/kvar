@@ -48,14 +48,22 @@ jobs:
           - name: linux-arm64-stable
             os: ubuntu-24.04-arm
             rust: stable
-          - name: macos-arm64-stable
-            os: macos-latest
-            rust: stable
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ matrix.rust }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Run tests
+        run: cargo test --locked
+
+  test-macos:
+    name: Test (macos-arm64-stable)
+    if: github.event_name == 'push'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run tests
         run: cargo test --locked
