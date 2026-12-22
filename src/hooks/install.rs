@@ -258,6 +258,7 @@ fn install_hooks(
         Harness::Claude | Harness::Codex => {
             let mut root = read_json_object_or_empty(&path)?;
             let hooks = ensure_object_field(&mut root, "hooks", &path)?;
+            strip_kvar_claude_style(hooks);
             let (pre_matcher, post_matcher) = if harness == Harness::Claude {
                 (
                     "Edit|Write|MultiEdit|NotebookEdit",
