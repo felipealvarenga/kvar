@@ -1375,11 +1375,12 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new()?;
         let store = TopicStore::open(&tmp.path().join("kvar.db"))?;
+        let fake_token = format!("{}{}", "ghp_", "1234567890abcdefghijklmnop");
 
         let blocked = store.upsert_state(&UpsertStateRequest {
             topic: "app-123456",
             slot: "rule:auth",
-            value: "Use token ghp_1234567890abcdefghijklmnop",
+            value: &format!("Use token {fake_token}"),
             status: "active",
             author_session: "cli",
             harness: "cli",
@@ -1399,7 +1400,7 @@ mod tests {
             prompt: "",
             body: "",
             files: &[FileTouch {
-                path: "ghp_1234567890abcdefghijklmnop.txt".into(),
+                path: format!("{fake_token}.txt"),
                 op: "read".into(),
             }],
             explicit: true,
@@ -1419,14 +1420,14 @@ mod tests {
                 kind: "turn",
                 summary: "",
                 prompt: "Check auth",
-                body: "Found key ghp_1234567890abcdefghijklmnop in logs",
+                body: &format!("Found key {fake_token} in logs"),
                 files: &[],
                 explicit: false,
                 event_id: "",
             })?
             .ok_or("expected redacted entry")?;
         let full = store.read_entry("app-123456", entry.seq)?;
-        assert!(!full.summary.contains("ghp_1234567890"));
+        assert!(!full.summary.contains(&fake_token));
         assert!(full.body.unwrap_or_default().contains("[redacted secret]"));
         Ok(())
     }

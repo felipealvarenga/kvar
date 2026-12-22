@@ -412,43 +412,55 @@ Discuss `sk_live_` prefix rules without an actual key.
 
     #[test]
     fn detects_private_key_tokens_and_db_urls() {
+        let pem = format!("notes\n{}OPENSSH PRIVATE KEY-----\nabc\n", "-----BEGIN ");
         assert_eq!(
-            scan("notes\n-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n"),
+            scan(&pem),
             Some(SecretMatch {
                 rule: "private-key-pem",
                 line: 2
             })
         );
+        let gh_token = format!("token: {}{}", "ghp_", "1234567890abcdefghijklmnop");
         assert_eq!(
-            scan("token: ghp_1234567890abcdefghijklmnop"),
+            scan(&gh_token),
             Some(SecretMatch {
                 rule: "github-personal-access-token",
                 line: 1
             })
         );
+        let gh_sample = format!("token: {}{}", "ghp_", "sample1234567890abcdef1234");
         assert_eq!(
-            scan("token: ghp_sample1234567890abcdef1234"),
+            scan(&gh_sample),
             Some(SecretMatch {
                 rule: "github-personal-access-token",
                 line: 1
             })
         );
+        let dsn = format!(
+            "url: {}admin:s3cr3tP4ss99@prod.db.internal:5432/main",
+            "postgres://"
+        );
         assert_eq!(
-            scan("url: postgres://admin:s3cr3tP4ss99@prod.db.internal:5432/main"),
+            scan(&dsn),
             Some(SecretMatch {
                 rule: "database-url-credentials",
                 line: 1
             })
         );
+        let openai = format!(
+            "legacy: {}{}",
+            "sk-", "Ab12Cd34Ef56Gh78Ij90Kl12Mn34Op56Qr78St90Uv12"
+        );
         assert_eq!(
-            scan("legacy: sk-Ab12Cd34Ef56Gh78Ij90Kl12Mn34Op56Qr78St90Uv12"),
+            scan(&openai),
             Some(SecretMatch {
                 rule: "openai-api-key",
                 line: 1
             })
         );
+        let webhook = format!("webhook: {}{}", "whsec_", "1234567890abcdefghijklmno");
         assert_eq!(
-            scan("webhook: whsec_1234567890abcdefghijklmno"),
+            scan(&webhook),
             Some(SecretMatch {
                 rule: "stripe-webhook-secret",
                 line: 1
