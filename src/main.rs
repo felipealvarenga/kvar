@@ -14,6 +14,7 @@ use kvar::mcp::serve_stdio;
 use kvar::topics::{
     FileTouch, PublishTurnRequest, StateAuthority, SubscriptionMode, TopicStore, UpsertStateRequest,
 };
+use kvar::update::{UpdateOutcome, check_for_update, run_update};
 
 const MAX_HOOK_STDIN_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -88,6 +89,16 @@ enum Command {
         /// Directory to inspect (defaults to current directory).
         #[arg(long)]
         dir: Option<PathBuf>,
+    },
+
+    /// Update kvar to the latest GitHub release (verifies SHA-256 and swaps atomically).
+    Update {
+        /// Only check whether a newer release is available without installing.
+        #[arg(long, default_value_t = false)]
+        check: bool,
+        /// Install a specific release version (e.g. `v0.1.1`).
+        #[arg(long)]
+        version: Option<String>,
     },
 
     /// Show live compacted context (state, challenges, active siblings, recent turns).
@@ -324,6 +335,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             },
         ),
         Command::Doctor { scope, dir } => cmd_doctor(&db_path, scope.into(), dir.as_deref()),
+        Command::Update { check, version } => cmd_update(check, version.as_deref()),
         other => run_topic_cmd(&db_path, other),
     }
 }
@@ -367,6 +379,7 @@ fn run_topic_cmd(db_path: &Path, command: Command) -> Result<(), Box<dyn std::er
         Command::Connect { .. }
         | Command::Disconnect { .. }
         | Command::Doctor { .. }
+        | Command::Update { .. }
         | Command::Mcp { .. }
         | Command::Hook { .. } => Ok(()),
     }
@@ -520,6 +533,53 @@ fn cmd_doctor(
             "  {} {} -> {} (by {})",
             c.topic, c.slot_key, c.challenge, c.challenge_author
         );
+    }
+    if let Some(latest) = check_for_update() {
+        println!(
+            "Update:    v{} -> {latest} available (run 'kvar update')",
+            env!("CARGO_PKG_VERSION")
+        );
+    }
+    Ok(())
+}
+
+fn cmd_update(check_only: bool, version: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    let existing_connections: Vec<(Harness, bool, bool)> = if check_only {
+        Vec::new()
+    } else {
+        diagnose_harnesses(InstallScope::Global, None)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|h| h.hooks_installed || h.mcp_installed)
+            .map(|h| (h.harness, h.hooks_installed, h.mcp_installed))
+            .collect()
+    };
+    match run_update(check_only, version)? {
+        UpdateOutcome::AlreadyUpToDate { current } => {
+            println!("kvar {current} is already up to date.");
+        }
+        UpdateOutcome::Available { current, latest } => {
+            println!("Update available: {current} -> {latest} (run 'kvar update')");
+        }
+        UpdateOutcome::Updated { from, to, binary } => {
+            println!("Updated kvar {from} -> {to} ({})", binary.display());
+            for (harness, hooks, mcp) in existing_connections {
+                let mut cmd = std::process::Command::new(&binary);
+                cmd.args(["connect", harness.as_str()]);
+                if hooks && !mcp {
+                    cmd.arg("--hooks-only");
+                } else if mcp && !hooks {
+                    cmd.arg("--mcp-only");
+                }
+                let status = cmd.status()?;
+                if !status.success() {
+                    eprintln!(
+                        "kvar: updated binary, but 'kvar connect {}' exited with {status}",
+                        harness.as_str()
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }
