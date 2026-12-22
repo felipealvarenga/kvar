@@ -544,9 +544,16 @@ fn cmd_doctor(
 }
 
 fn cmd_update(check_only: bool, version: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
-    let had_hooks = !check_only
-        && diagnose_harnesses(InstallScope::Global, None)
-            .is_ok_and(|d| d.iter().any(|h| h.hooks_installed || h.mcp_installed));
+    let existing_connections: Vec<(Harness, bool, bool)> = if check_only {
+        Vec::new()
+    } else {
+        diagnose_harnesses(InstallScope::Global, None)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|h| h.hooks_installed || h.mcp_installed)
+            .map(|h| (h.harness, h.hooks_installed, h.mcp_installed))
+            .collect()
+    };
     match run_update(check_only, version)? {
         UpdateOutcome::AlreadyUpToDate { current } => {
             println!("kvar {current} is already up to date.");
@@ -556,12 +563,20 @@ fn cmd_update(check_only: bool, version: Option<&str>) -> Result<(), Box<dyn std
         }
         UpdateOutcome::Updated { from, to, binary } => {
             println!("Updated kvar {from} -> {to} ({})", binary.display());
-            if had_hooks {
-                let status = std::process::Command::new(&binary)
-                    .arg("connect")
-                    .status()?;
+            for (harness, hooks, mcp) in existing_connections {
+                let mut cmd = std::process::Command::new(&binary);
+                cmd.args(["connect", harness.as_str()]);
+                if hooks && !mcp {
+                    cmd.arg("--hooks-only");
+                } else if mcp && !hooks {
+                    cmd.arg("--mcp-only");
+                }
+                let status = cmd.status()?;
                 if !status.success() {
-                    eprintln!("kvar: updated binary, but 'kvar connect' exited with {status}");
+                    eprintln!(
+                        "kvar: updated binary, but 'kvar connect {}' exited with {status}",
+                        harness.as_str()
+                    );
                 }
             }
         }
