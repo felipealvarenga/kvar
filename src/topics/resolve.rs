@@ -1,135 +1,142 @@
-use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
 use super::{SubscriptionMode, TopicError, TopicSubscription};
 
-const MAX_TOPICS_FILE_BYTES: u64 = 64 * 1024;
-const MAX_GIT_META_BYTES: u64 = 16 * 1024;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitContext {
+    pub worktree_root: PathBuf,
+    pub common_dir: PathBuf,
+    pub repo_name: String,
+    pub branch: String,
+}
 
 pub fn normalize_topic(raw: &str) -> Result<String, TopicError> {
-    let trimmed = raw.trim().trim_matches('/');
-    if trimmed.is_empty() || trimmed.len() > 96 {
-        return Err(TopicError::InvalidTopic(format!(
-            "topic must be 1..=96 chars: '{raw}'"
-        )));
-    }
-    if trimmed.contains("..") {
-        return Err(TopicError::InvalidTopic(
-            "topic must not contain '..'".into(),
-        ));
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(TopicError::InvalidTopic("topic cannot be empty".into()));
     }
     let mut out = String::with_capacity(trimmed.len());
     let mut prev_slash = false;
     for ch in trimmed.chars() {
-        let lower = ch.to_ascii_lowercase();
-        if lower.is_ascii_alphanumeric() || matches!(lower, '-' | '_' | '.') {
-            out.push(lower);
-            prev_slash = false;
-        } else if lower == '/' {
-            if !prev_slash {
-                out.push('/');
-                prev_slash = true;
+        let mapped = match ch {
+            'a'..='z' | '0'..='9' | '-' | '_' | '.' => ch,
+            'A'..='Z' => ch.to_ascii_lowercase(),
+            '/' | '\\' => '/',
+            ' ' | ':' => '-',
+            _ => continue,
+        };
+        if mapped == '/' {
+            if out.is_empty() || prev_slash {
+                continue;
             }
-        } else if lower.is_whitespace() {
-            out.push('-');
-            prev_slash = false;
+            prev_slash = true;
+            out.push('/');
         } else {
-            return Err(TopicError::InvalidTopic(format!(
-                "unsupported character '{ch}' in topic '{raw}'"
-            )));
+            prev_slash = false;
+            out.push(mapped);
         }
     }
-    let cleaned = out.trim_matches('/').to_string();
-    if cleaned.is_empty() {
-        return Err(TopicError::InvalidTopic(format!("empty topic: '{raw}'")));
+    let cleaned = out.trim_matches('/').trim_matches('-').to_string();
+    if cleaned.is_empty() || cleaned.contains("..") {
+        return Err(TopicError::InvalidTopic(format!("invalid topic: {raw}")));
+    }
+    if cleaned.len() > 120 {
+        return Err(TopicError::InvalidTopic(
+            "topic exceeds 120 characters".into(),
+        ));
     }
     Ok(cleaned)
+}
+
+pub fn parse_slot_id(raw: &str) -> Result<(&'static str, String), TopicError> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("goal") {
+        return Ok(("goal", "goal".to_string()));
+    }
+    let Some((raw_kind, raw_key)) = trimmed.split_once(':') else {
+        return Err(TopicError::InvalidInput(format!(
+            "slot must be 'goal' or '<kind>:<key>' (e.g. 'rule:currency'), got: {raw}"
+        )));
+    };
+    let kind = normalize_slot_kind(raw_kind)?;
+    if kind == "goal" {
+        return Ok(("goal", "goal".to_string()));
+    }
+    let slug = slug_segment(raw_key);
+    if slug.is_empty() {
+        return Err(TopicError::InvalidInput(format!(
+            "slot '{kind}:<key>' requires a non-empty key"
+        )));
+    }
+    Ok((kind, format!("{kind}:{slug}")))
 }
 
 pub(super) fn normalize_slot_kind(raw: &str) -> Result<&'static str, TopicError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "goal" => Ok("goal"),
-        "blocked" | "blocker" => Ok("blocked"),
-        "rule" | "business_rule" => Ok("rule"),
+        "rule" => Ok("rule"),
         "decision" => Ok("decision"),
         "dead_end" | "dead-end" | "deadend" => Ok("dead_end"),
-        "question" | "open_question" => Ok("question"),
-        "note" | "fact" => Ok("note"),
-        other => Err(TopicError::InvalidSlot(format!(
-            "unknown kind '{other}' (expected goal|blocked|rule|decision|dead_end|question|note)"
+        "blocked" | "blocker" => Ok("blocked"),
+        other => Err(TopicError::InvalidInput(format!(
+            "unknown slot kind '{other}' (expected goal, rule, decision, dead_end, blocked)"
         ))),
     }
 }
 
 pub(super) fn normalize_slot_status(raw: &str) -> Result<&'static str, TopicError> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "active" | "open" => Ok("active"),
-        "resolved" | "done" | "closed" => Ok("resolved"),
-        "superseded" | "obsolete" => Ok("superseded"),
-        other => Err(TopicError::InvalidSlot(format!(
-            "unknown status '{other}' (expected active|resolved|superseded)"
+        "" | "active" => Ok("active"),
+        "resolved" | "done" => Ok("resolved"),
+        other => Err(TopicError::InvalidInput(format!(
+            "unknown slot status '{other}' (expected active or resolved)"
         ))),
     }
 }
 
-pub(super) fn normalize_slot_key(kind: &str, raw_key: Option<&str>) -> Result<String, TopicError> {
-    let key = raw_key.map_or("", str::trim);
-    if key.is_empty() {
-        if kind == "goal" {
-            return Ok("goal".to_string());
-        }
-        return Err(TopicError::InvalidSlot(format!(
-            "slot key is required for kind '{kind}'"
-        )));
-    }
-    let slug = slug_segment(key);
-    if slug.is_empty() {
-        return Err(TopicError::InvalidSlot(format!("invalid slot key '{key}'")));
-    }
-    let prefix = format!("{kind}:");
-    if slug == kind || slug.starts_with(&prefix) {
-        Ok(slug)
-    } else {
-        Ok(format!("{prefix}{slug}"))
-    }
-}
-
 fn slug_segment(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut last_dash = false;
-    for ch in raw.chars() {
-        let c = ch.to_ascii_lowercase();
-        if c.is_ascii_alphanumeric() || matches!(c, '_' | ':') {
-            out.push(c);
-            last_dash = false;
-        } else if !last_dash && !out.is_empty() {
-            out.push('-');
-            last_dash = true;
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        let mapped = match ch {
+            'a'..='z' | '0'..='9' => ch,
+            'A'..='Z' => ch.to_ascii_lowercase(),
+            '-' | '_' | ' ' | '/' | '.' | ':' => '-',
+            _ => continue,
+        };
+        if mapped == '-' {
+            if !out.is_empty() && !prev_dash {
+                out.push('-');
+                prev_dash = true;
+            }
+        } else {
+            out.push(mapped);
+            prev_dash = false;
         }
     }
-    out.trim_matches('-').to_string()
+    out.trim_matches('-').chars().take(64).collect()
 }
 
 pub fn parse_topic_spec_list(raw: &str) -> Vec<TopicSubscription> {
     let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for part in raw.split([',', '\n']) {
+    for part in raw.split([',', '\n', ' ', '\t']) {
         let trimmed = part.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let (topic_raw, mode) = match trimmed.rsplit_once(':') {
-            Some((lhs, rhs))
-                if rhs.eq_ignore_ascii_case("ro") || rhs.eq_ignore_ascii_case("rw") =>
-            {
-                (lhs, SubscriptionMode::parse(rhs))
-            }
-            _ => (trimmed, SubscriptionMode::Rw),
+        let (name_part, mode) = if let Some(stripped) = trimmed.strip_suffix(":ro") {
+            (stripped, SubscriptionMode::ReadOnly)
+        } else if let Some(stripped) = trimmed.strip_suffix(":rw") {
+            (stripped, SubscriptionMode::ReadWrite)
+        } else {
+            (trimmed, SubscriptionMode::ReadWrite)
         };
-        if let Ok(topic) = normalize_topic(topic_raw)
-            && seen.insert(topic.clone())
+        if let Ok(topic) = normalize_topic(name_part)
+            && !out.iter().any(|s: &TopicSubscription| s.topic == topic)
         {
             out.push(TopicSubscription { topic, mode });
         }
@@ -137,88 +144,134 @@ pub fn parse_topic_spec_list(raw: &str) -> Vec<TopicSubscription> {
     out
 }
 
-pub(super) fn read_nearest_topics_file(cwd: &Path) -> Option<Vec<TopicSubscription>> {
-    let mut current = Some(cwd);
-    while let Some(dir) = current {
-        let candidate = dir.join(".kvar-topics");
-        if candidate.is_file()
-            && let Some(content) = read_bounded_string(&candidate, MAX_TOPICS_FILE_BYTES)
-        {
-            let parsed = parse_topic_spec_list(&content);
-            if !parsed.is_empty() {
-                return Some(parsed);
-            }
-        }
-        current = dir.parent();
-    }
-    None
-}
-
-/// Infer `<git-repo>/<branch>` directly from `.git/HEAD` without spawning a `git` subprocess.
 pub fn infer_auto_topic(cwd: &Path) -> Option<String> {
-    let (repo_root, branch) = detect_git_repo_and_branch(cwd)?;
-    let repo_name = repo_root
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("repo");
-    let combined = format!("{repo_name}/{branch}");
-    normalize_topic(&combined).ok()
+    let git = detect_git_context(cwd)?;
+    let repo_slug = slug_segment(&git.repo_name);
+    let prefix = if repo_slug.is_empty() {
+        "repo".to_string()
+    } else {
+        repo_slug
+    };
+    let canonical_common = fs::canonicalize(&git.common_dir).unwrap_or(git.common_dir);
+    let mut hasher = Sha256::new();
+    hasher.update(canonical_common.to_string_lossy().as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    let short_hash = &digest[..6];
+    normalize_topic(&format!("{prefix}-{short_hash}")).ok()
 }
 
 pub fn detect_git_root(start: &Path) -> Option<PathBuf> {
-    detect_git_repo_and_branch(start).map(|(root, _)| root)
+    detect_git_context(start).map(|g| g.worktree_root)
 }
 
-fn detect_git_repo_and_branch(start: &Path) -> Option<(PathBuf, String)> {
-    let mut current = Some(start);
-    while let Some(dir) = current {
-        let dot_git = dir.join(".git");
+pub fn detect_checkout_root_string(cwd: &Path) -> String {
+    let root = detect_git_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    canonical_dir_string(&root).unwrap_or_else(|_| root.to_string_lossy().into_owned())
+}
+
+pub fn detect_git_branch(cwd: &Path) -> String {
+    detect_git_context(cwd).map_or_else(String::new, |g| g.branch)
+}
+
+pub fn detect_git_context(start: &Path) -> Option<GitContext> {
+    let mut cur = if start.is_file() {
+        start.parent()?.to_path_buf()
+    } else {
+        start.to_path_buf()
+    };
+    loop {
+        let dot_git = cur.join(".git");
         if dot_git.is_dir() {
-            let branch = read_head_branch(&dot_git.join("HEAD")).unwrap_or_else(|| "head".into());
-            return Some((dir.to_path_buf(), branch));
+            let branch = read_head_branch(&dot_git.join("HEAD")).unwrap_or_default();
+            let repo_name = cur
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("repo")
+                .to_string();
+            return Some(GitContext {
+                worktree_root: cur,
+                common_dir: dot_git,
+                repo_name,
+                branch,
+            });
         }
-        if dot_git.is_file()
-            && let Some(content) = read_bounded_string(&dot_git, MAX_GIT_META_BYTES)
-            && let Some(gitdir_raw) = content.trim().strip_prefix("gitdir:")
-        {
-            let gitdir_path = Path::new(gitdir_raw.trim());
-            let resolved = if gitdir_path.is_absolute() {
-                gitdir_path.to_path_buf()
-            } else {
-                dir.join(gitdir_path)
-            };
-            let branch = read_head_branch(&resolved.join("HEAD")).unwrap_or_else(|| "head".into());
-            return Some((dir.to_path_buf(), branch));
+        if dot_git.is_file() {
+            let content = read_bounded_string(&dot_git, 4096)?;
+            if let Some(gitdir_raw) = content.trim().strip_prefix("gitdir:") {
+                let gitdir_path = PathBuf::from(gitdir_raw.trim());
+                let resolved_git_dir = if gitdir_path.is_absolute() {
+                    gitdir_path
+                } else {
+                    cur.join(gitdir_path)
+                };
+                let raw_common = resolve_common_dir(&resolved_git_dir);
+                let common_dir = fs::canonicalize(&raw_common).unwrap_or(raw_common);
+                let repo_name = common_dir
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .or_else(|| cur.file_name())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("repo")
+                    .to_string();
+                let branch = read_head_branch(&resolved_git_dir.join("HEAD")).unwrap_or_default();
+                return Some(GitContext {
+                    worktree_root: cur,
+                    common_dir,
+                    repo_name,
+                    branch,
+                });
+            }
         }
-        current = dir.parent();
+        if !cur.pop() {
+            return None;
+        }
     }
-    None
+}
+
+fn resolve_common_dir(git_dir: &Path) -> PathBuf {
+    let common_file = git_dir.join("commondir");
+    if let Some(raw) = read_bounded_string(&common_file, 4096) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let rel = PathBuf::from(trimmed);
+            return if rel.is_absolute() {
+                rel
+            } else {
+                git_dir.join(rel)
+            };
+        }
+    }
+    git_dir.to_path_buf()
 }
 
 fn read_head_branch(head_path: &Path) -> Option<String> {
-    let raw = read_bounded_string(head_path, MAX_GIT_META_BYTES)?;
+    let raw = read_bounded_string(head_path, 512)?;
     let trimmed = raw.trim();
-    if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
-        return Some(branch.replace('/', "-"));
+    if let Some(rest) = trimmed.strip_prefix("ref: refs/heads/") {
+        return Some(rest.to_string());
     }
-    if let Some(rest) = trimmed.strip_prefix("ref: ") {
-        let tail = rest.rsplit('/').next().unwrap_or(rest);
-        return Some(tail.to_string());
+    if let Some(rest) = trimmed.strip_prefix("ref:") {
+        let leaf = rest.trim().rsplit('/').next().unwrap_or("detached");
+        return Some(leaf.to_string());
     }
-    if trimmed.len() >= 7 {
-        return Some(trimmed.chars().take(8).collect());
+    if trimmed.len() >= 7 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(format!("detached:{}", &trimmed[..7]));
     }
     None
 }
 
 fn read_bounded_string(path: &Path, max_bytes: u64) -> Option<String> {
-    let file = File::open(path).ok()?;
-    let mut buf = String::new();
-    file.take(max_bytes).read_to_string(&mut buf).ok()?;
-    Some(buf)
+    let file = fs::File::open(path).ok()?;
+    let mut out = String::new();
+    file.take(max_bytes).read_to_string(&mut out).ok()?;
+    Some(out)
 }
 
 pub(super) fn canonical_dir_string(dir: &Path) -> Result<String, TopicError> {
-    let canonical = fs::canonicalize(dir)?;
-    Ok(canonical.to_string_lossy().into_owned())
+    let resolved = if dir.exists() {
+        fs::canonicalize(dir)?
+    } else {
+        dir.to_path_buf()
+    };
+    Ok(resolved.to_string_lossy().into_owned())
 }

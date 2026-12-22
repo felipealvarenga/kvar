@@ -1,4 +1,6 @@
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -6,78 +8,79 @@ use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabiliti
 use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use crate::topics::{
-    FileTouch, PublishTurnRequest, StateAuthority, TopicStore, UpsertStateRequest,
+    FileTouch, PublishTurnRequest, StateAuthority, TopicError, TopicStore, UpsertStateRequest,
 };
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct ContextSetArgs {
-    /// Topic name (e.g. "my-repo/feat-auth" or "product-core").
-    pub topic: String,
-    /// Slot kind: `goal` | `rule` | `decision` | `dead_end` | `blocked` (or `question` | `note`).
-    pub kind: String,
-    /// Stable slot key within kind (required unless kind is "goal"), e.g. "paid-invoice".
-    pub key: Option<String>,
-    /// Concise current truth (1 short active-voice sentence, 20 words max). Supersedes agent slots or challenges human slots.
-    pub value: String,
-    /// Slot lifecycle status: active (default), resolved, or superseded.
-    pub status: Option<String>,
-    /// Short reason or evidence when reversing an existing slot or challenging a human slot.
-    pub reason: Option<String>,
+struct ContextSetArgs {
+    /// Slot id: `goal`, `rule:<key>`, `decision:<key>`, `dead_end:<key>`, or `blocked:<key>`.
+    slot: String,
+    /// Concise current truth (1 short active-voice sentence, 20 words max).
+    value: String,
+    /// Optional topic name (defaults to current working directory repo topic).
+    topic: Option<String>,
+    /// Slot lifecycle status: `active` (default) or `resolved`.
+    status: Option<String>,
+    /// Short reason or evidence when reversing a slot or challenging a human slot.
+    reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct ContextPostArgs {
-    /// Topic name to publish into.
-    pub topic: String,
+struct ContextPostArgs {
     /// Short summary of what was discovered or changed.
-    pub summary: String,
-    /// Optional unabridged body (e.g. pasted spec or detailed reasoning), retrievable via `context_read`.
-    pub body: Option<String>,
+    summary: String,
+    /// Optional topic name (defaults to current working directory repo topic).
+    topic: Option<String>,
+    /// Optional detailed body (capped at 32 KiB), retrievable via `context_read`.
+    body: Option<String>,
     /// Optional list of relevant file paths touched or mapped.
-    pub files: Option<Vec<String>>,
+    files: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct ContextReadArgs {
-    /// Topic name.
-    pub topic: String,
-    /// Exact sequence number to fetch with its full unabridged body.
-    pub seq: Option<i64>,
+struct ContextReadArgs {
+    /// Optional topic name (defaults to current working directory repo topic).
+    topic: Option<String>,
+    /// Exact sequence number to fetch with its full body.
+    seq: Option<i64>,
     /// Fetch compact entries after this sequence number when `seq` is omitted.
-    pub since_seq: Option<i64>,
+    since_seq: Option<i64>,
     /// Maximum entries returned for `since_seq` queries (1-50, default 20).
-    pub limit: Option<usize>,
+    limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct ContextSearchArgs {
-    /// Keywords to search across topic history (FTS5).
-    pub query: String,
+struct ContextSearchArgs {
+    /// Keywords to search across topic history (SQLite FTS5).
+    query: String,
     /// Optional topic filter; omit to search across all topics.
-    pub topic: Option<String>,
+    topic: Option<String>,
     /// Maximum hits (1-25, default 10).
-    pub limit: Option<usize>,
+    limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct ContextSyncArgs {
-    /// Topic name to sync (e.g. "my-repo/main").
-    pub topic: String,
+struct ContextSyncArgs {
+    /// Optional topic name (defaults to current working directory repo topic).
+    topic: Option<String>,
     /// Optional task prompt or question used to recall matching historical turns via FTS5.
-    pub query: Option<String>,
+    query: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct ContextListArgs {
+struct ContextListArgs {
     /// Include closed topics as well as active ones.
-    pub include_closed: Option<bool>,
+    include_closed: Option<bool>,
 }
 
 #[derive(Clone)]
 pub struct KvarServer {
     topics: Arc<TopicStore>,
+    session_id: String,
     read_only: bool,
     tool_router: ToolRouter<Self>,
 }
@@ -85,201 +88,193 @@ pub struct KvarServer {
 #[tool_router]
 impl KvarServer {
     pub fn new(topics: Arc<TopicStore>, read_only: bool) -> Self {
-        let mut tool_router = Self::tool_router();
+        let mut router = Self::tool_router();
         if read_only {
-            tool_router.remove_route("context_set");
-            tool_router.remove_route("context_post");
+            router.remove_route("context_set");
+            router.remove_route("context_post");
         }
         Self {
             topics,
+            session_id: generate_mcp_session_id(),
             read_only,
-            tool_router,
+            tool_router: router,
         }
     }
 
+    async fn run_store<T, F>(&self, op: F) -> Result<T, rmcp::ErrorData>
+    where
+        T: Send + 'static,
+        F: FnOnce(&TopicStore) -> Result<T, TopicError> + Send + 'static,
+    {
+        let store = Arc::clone(&self.topics);
+        tokio::task::spawn_blocking(move || op(&store))
+            .await
+            .map_err(|e| rmcp::ErrorData::internal_error(format!("join error: {e}"), None))?
+            .map_err(|e| rmcp::ErrorData::invalid_params(e.to_string(), None))
+    }
+
     #[tool(
-        description = "Sync with a live shared topic: returns current compacted state slots, pending challenges, hot codebase files, active sibling sessions, recent turns, and optional prompt-matched recall."
+        name = "context_sync",
+        description = "Sync with a live shared topic: returns compact Markdown with current state slots, pending challenges, active siblings, recent turns, and optional FTS5 recall."
     )]
     async fn context_sync(
         &self,
         Parameters(args): Parameters<ContextSyncArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        let store = Arc::clone(&self.topics);
-        let res = tokio::task::spawn_blocking(move || {
-            store.bootstrap_snapshot(&args.topic, args.query.as_deref())
-        })
-        .await
-        .map_err(|e| rmcp::ErrorData::internal_error(format!("task failed: {e}"), None))?;
-
-        match res {
-            Ok(packet) => json_tool_result(&packet),
-            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(
-                err.to_string(),
-            )])),
-        }
+        let markdown = self
+            .run_store(move |store| {
+                let topic = resolve_mcp_topic(store, args.topic)?;
+                store.render_topic_markdown(&topic, args.query.as_deref())
+            })
+            .await?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(markdown)]))
     }
 
     #[tool(
-        description = "Upsert a compacted state slot (goal, rule, decision, dead_end, blocked) on a live shared topic. Write one short active-voice sentence (20 words max, condition first, exact file paths). Pass `reason` when reversing a slot or challenging a human slot. Blocks secrets."
+        name = "context_set",
+        description = "Upsert a compacted state slot (`goal`, `rule:<key>`, `decision:<key>`, `dead_end:<key>`, `blocked:<key>`). Write one short active-voice sentence (20 words max). Pass `reason` when reversing a slot or challenging a human slot. Blocks secrets."
     )]
     async fn context_set(
         &self,
         Parameters(args): Parameters<ContextSetArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        if self.read_only {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(
-                "kvar MCP server is running in read-only mode",
-            )]));
-        }
-        let store = Arc::clone(&self.topics);
-        let status = args.status.unwrap_or_else(|| "active".to_string());
-        let res = tokio::task::spawn_blocking(move || {
-            store.upsert_state(&UpsertStateRequest {
-                topic: &args.topic,
-                kind: &args.kind,
-                key: args.key.as_deref(),
-                value: &args.value,
-                status: &status,
-                author_session: "stdio",
-                harness: "mcp",
-                cwd: "",
-                authority: StateAuthority::Agent,
-                reason: args.reason.as_deref(),
+        let session_id = self.session_id.clone();
+        let slot = self
+            .run_store(move |store| {
+                let cwd = current_dir_path();
+                let topic = resolve_mcp_topic(store, args.topic)?;
+                store.ensure_topic_writable_for_cwd(&cwd, &topic)?;
+                let status = args.status.unwrap_or_else(|| "active".to_string());
+                store.upsert_state(&UpsertStateRequest {
+                    topic: &topic,
+                    slot: &args.slot,
+                    value: &args.value,
+                    status: &status,
+                    author_session: &session_id,
+                    harness: "mcp",
+                    cwd: &cwd.to_string_lossy(),
+                    authority: StateAuthority::Agent,
+                    reason: args.reason.as_deref(),
+                })
             })
-        })
-        .await
-        .map_err(|e| rmcp::ErrorData::internal_error(format!("task failed: {e}"), None))?;
-
-        match res {
-            Ok(slot) => json_tool_result(&slot),
-            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(
-                err.to_string(),
-            )])),
-        }
+            .await?;
+        let seq = if slot.challenged {
+            slot.challenge_seq
+        } else {
+            slot.updated_seq
+        };
+        json_tool_result(&json!({
+            "topic": slot.topic,
+            "seq": seq,
+            "slot": slot,
+        }))
     }
 
     #[tool(
-        description = "Publish an update or detailed context note into a live shared topic feed. Sibling sessions receive the compact summary on their next turn and can fetch the full body via `context_read`. Blocks secrets."
+        name = "context_post",
+        description = "Publish a note or detailed update into a live shared topic feed. Siblings receive the summary on their next turn and can fetch the body via `context_read`. Blocks secrets."
     )]
     async fn context_post(
         &self,
         Parameters(args): Parameters<ContextPostArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        if self.read_only {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(
-                "kvar MCP server is running in read-only mode",
-            )]));
-        }
-        let store = Arc::clone(&self.topics);
-        let files: Vec<FileTouch> = args
-            .files
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| FileTouch {
-                path: p,
-                op: "read".to_string(),
+        let session_id = self.session_id.clone();
+        let entry = self
+            .run_store(move |store| {
+                let cwd = current_dir_path();
+                let topic = resolve_mcp_topic(store, args.topic)?;
+                store.ensure_topic_writable_for_cwd(&cwd, &topic)?;
+                let files: Vec<FileTouch> = args
+                    .files
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|p| FileTouch {
+                        path: p,
+                        op: "read".to_string(),
+                    })
+                    .collect();
+                let body = args.body.unwrap_or_default();
+                store.publish_turn(&PublishTurnRequest {
+                    topic: &topic,
+                    session_id: &session_id,
+                    harness: "mcp",
+                    cwd: &cwd.to_string_lossy(),
+                    kind: "note",
+                    summary: &args.summary,
+                    prompt: "",
+                    body: &body,
+                    files: &files,
+                    explicit: true,
+                    event_id: "",
+                })
             })
-            .collect();
-        let body = args.body.unwrap_or_else(|| args.summary.clone());
-        let res = tokio::task::spawn_blocking(move || {
-            store.publish_turn(&PublishTurnRequest {
-                topic: &args.topic,
-                session_id: "stdio",
-                harness: "mcp",
-                cwd: "",
-                kind: "note",
-                prompt: &args.summary,
-                assistant_text: &body,
-                files: &files,
-                reject_secrets: true,
-            })
-        })
-        .await
-        .map_err(|e| rmcp::ErrorData::internal_error(format!("task failed: {e}"), None))?;
-
-        match res {
-            Ok(Some(entry)) => json_tool_result(&entry),
-            Ok(None) => json_tool_result(&serde_json::json!({ "status": "deduplicated_or_empty" })),
-            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(
-                err.to_string(),
-            )])),
-        }
+            .await?;
+        json_tool_result(&entry)
     }
 
     #[tool(
-        description = "Read a full unabridged topic entry by `seq`, or fetch compact entries after `since_seq`."
+        name = "context_read",
+        description = "Read a topic entry's full body by `seq`, or fetch compact entries after `since_seq`."
     )]
     async fn context_read(
         &self,
         Parameters(args): Parameters<ContextReadArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        let store = Arc::clone(&self.topics);
-        let res = tokio::task::spawn_blocking(move || {
-            if let Some(seq) = args.seq {
-                store
-                    .read_entry(&args.topic, seq)
-                    .map(|e| serde_json::json!(e))
-            } else {
-                let since = args.since_seq.unwrap_or(0);
-                let limit = args.limit.unwrap_or(20);
-                store
-                    .read_since(&args.topic, since, limit)
-                    .map(|entries| serde_json::json!({ "topic": args.topic, "entries": entries }))
-            }
-        })
-        .await
-        .map_err(|e| rmcp::ErrorData::internal_error(format!("task failed: {e}"), None))?;
-
-        match res {
-            Ok(val) => json_tool_result(&val),
-            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(
-                err.to_string(),
-            )])),
-        }
+        let val = self
+            .run_store(move |store| {
+                let topic = resolve_mcp_topic(store, args.topic)?;
+                if let Some(seq) = args.seq {
+                    let entry = store.read_entry(&topic, seq)?;
+                    Ok(json!(entry))
+                } else {
+                    let entries = store.read_since(
+                        &topic,
+                        args.since_seq.unwrap_or(0),
+                        args.limit.unwrap_or(20),
+                    )?;
+                    Ok(json!({ "topic": topic, "entries": entries }))
+                }
+            })
+            .await?;
+        json_tool_result(&val)
     }
 
     #[tool(
-        description = "Search historical turns and state updates across live shared topics using SQLite FTS5."
+        name = "context_search",
+        description = "Search historical turns and active state across live shared topics using SQLite FTS5."
     )]
     async fn context_search(
         &self,
         Parameters(args): Parameters<ContextSearchArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        let store = Arc::clone(&self.topics);
-        let limit = args.limit.unwrap_or(10);
-        let res = tokio::task::spawn_blocking(move || {
-            store.search_entries(args.topic.as_deref(), &args.query, limit)
-        })
-        .await
-        .map_err(|e| rmcp::ErrorData::internal_error(format!("task failed: {e}"), None))?;
-
-        match res {
-            Ok(hits) => json_tool_result(&serde_json::json!({ "hits": hits })),
-            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(
-                err.to_string(),
-            )])),
-        }
+        let hits = self
+            .run_store(move |store| {
+                store.search_entries(args.topic.as_deref(), &args.query, args.limit.unwrap_or(10))
+            })
+            .await?;
+        json_tool_result(&json!({ "hits": hits }))
     }
 
     #[tool(
-        description = "List live shared context topics with sequence counts and active sessions."
+        name = "context_list",
+        description = "List live shared context topics with sequence counts, active state counts, and the recommended topic for this working directory."
     )]
     async fn context_list(
         &self,
         Parameters(args): Parameters<ContextListArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        let store = Arc::clone(&self.topics);
-        let include_closed = args.include_closed.unwrap_or(false);
-        let res = tokio::task::spawn_blocking(move || store.list_topics(include_closed))
-            .await
-            .map_err(|e| rmcp::ErrorData::internal_error(format!("task failed: {e}"), None))?;
-
-        match res {
-            Ok(topics) => json_tool_result(&serde_json::json!({ "topics": topics })),
-            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(
-                err.to_string(),
-            )])),
-        }
+        let val = self
+            .run_store(move |store| {
+                let topics = store.list_topics(args.include_closed.unwrap_or(false))?;
+                let cwd = current_dir_path();
+                let current_topics = store.resolve_topics_for_cwd(&cwd)?;
+                Ok(json!({
+                    "current_dir_topics": current_topics,
+                    "topics": topics,
+                }))
+            })
+            .await?;
+        json_tool_result(&val)
     }
 }
 
@@ -288,18 +283,62 @@ impl KvarServer {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for KvarServer {
     fn get_info(&self) -> ServerConfig {
-        let instructions = String::from(
-            "You are connected to kvar (local shared working context across parallel AI sessions). \
-             If you did not receive an injected context packet, call `context_list` and `context_sync(topic)` before starting work. \
-             Call `context_set` for goal, rule, decision, dead_end, or blocked changes, and pass `reason` when reversing a slot. \
-             Follow ASD-STE100 style: one short active-voice sentence (20 words max), conditions first, exact file paths or symbols. \
-             Human-set slots cannot be overwritten by agents; `context_set` records a challenge for human review. \
-             Call `context_read(topic, seq)` for full turn text and `context_search(query)` for older turns.",
-        );
+        let instructions = if self.read_only {
+            String::from(
+                "You are connected to kvar in read-only mode (local shared working context across parallel AI sessions). \
+                 Call `context_sync` to read current state and active siblings (topic defaults to the current repo). \
+                 Call `context_read(seq, topic?)` for full entry text and `context_search(query, topic?)` for older turns.",
+            )
+        } else {
+            String::from(
+                "You are connected to kvar (local shared working context across parallel AI sessions). \
+                 If you did not receive an injected context packet, call `context_sync` before starting work (topic defaults to the current repo). \
+                 Call `context_set(slot, value, reason?)` for goal, rule:<k>, decision:<k>, dead_end:<k>, or blocked:<k> changes. \
+                 Write one short active-voice sentence (20 words max), conditions first, exact file paths or symbols. \
+                 Human-set slots cannot be overwritten by agents; `context_set` records a challenge for human review. \
+                 Call `context_read(seq, topic?)` for full text and `context_search(query, topic?)` for older turns.",
+            )
+        };
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("kvar", env!("CARGO_PKG_VERSION")))
             .with_instructions(instructions)
     }
+}
+
+fn resolve_mcp_topic(store: &TopicStore, explicit: Option<String>) -> Result<String, TopicError> {
+    if let Some(t) = explicit
+        && !t.trim().is_empty()
+    {
+        return Ok(t);
+    }
+    let cwd = current_dir_path();
+    let subs = store.resolve_topics_for_cwd(&cwd)?;
+    subs.into_iter().next().map(|s| s.topic).ok_or_else(|| {
+        TopicError::InvalidTopic(
+            "could not infer topic from working directory; pass `topic` explicitly or run `kvar bind <topic>`"
+                .into(),
+        )
+    })
+}
+
+fn current_dir_path() -> PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn generate_mcp_session_id() -> String {
+    if let Ok(explicit) = std::env::var("KVAR_SESSION_ID")
+        && !explicit.trim().is_empty()
+    {
+        return format!("mcp:{}", explicit.trim());
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut hasher = Sha256::new();
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(nanos.to_le_bytes());
+    let hex = hex::encode(hasher.finalize());
+    format!("mcp:{}", &hex[..8])
 }
 
 fn json_tool_result<T: serde::Serialize>(val: &T) -> Result<CallToolResult, rmcp::ErrorData> {
@@ -312,8 +351,9 @@ pub async fn serve_stdio(
     topics: Arc<TopicStore>,
     read_only: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let server = KvarServer::new(topics, read_only);
-    let running = server.serve(rmcp::transport::stdio()).await?;
-    running.waiting().await?;
+    let service = KvarServer::new(topics, read_only)
+        .serve(rmcp::transport::stdio())
+        .await?;
+    service.waiting().await?;
     Ok(())
 }

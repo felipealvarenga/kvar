@@ -3,8 +3,7 @@ mod render;
 mod resolve;
 mod store;
 
-use std::collections::HashSet;
-use std::fs;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -13,33 +12,35 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::db::{
-    configure_connection, ensure_private_state_dir, set_private_file_perms, truncate_utf8,
+    DEFAULT_BUSY_TIMEOUT_MS, HOOK_BUSY_TIMEOUT_MS, configure_connection, ensure_private_state_dir,
+    set_private_file_perms, truncate_utf8,
 };
 use crate::secrets;
 
 use self::poll::{
-    PollContext, SingleTopicPoll, build_bootstrap_packet_tx, commit_pre_edit_pending_tx,
-    poll_single_topic_tx, scan_pre_edit_topic,
+    PollContext, PreEditSession, SingleTopicPlan, build_bootstrap_packet_tx,
+    commit_pre_edit_pending_tx, commit_prompt_commits_tx, plan_single_topic_tx,
+    scan_pre_edit_topic,
 };
 use self::render::{
     build_full_body, build_turn_summary, combine_poll_sections, compact_one_line,
     render_bootstrap_markdown,
 };
 use self::resolve::{
-    canonical_dir_string, normalize_slot_key, normalize_slot_kind, normalize_slot_status,
-    read_nearest_topics_file,
+    canonical_dir_string, detect_checkout_root_string, detect_git_branch, normalize_slot_status,
 };
 use self::store::{
-    DuplicateMerge, EntryRow, FileTouchWrite, SessionTouch, SlotChallengeWrite, StateWrite,
-    apply_slot_challenge_tx, current_max_seq, ensure_topic_open, init_topics_schema,
-    insert_entry_row, is_transport_caller, load_single_state_slot_tx, merge_recent_duplicate_tx,
-    next_seq, record_state_slot_tx, row_to_binding, row_to_entry_compact, row_to_entry_full,
+    EntryRow, FileHashResult, PrecomputedFileTouch, SessionTouch, SlotChallengeWrite, StateWrite,
+    apply_slot_challenge_tx, ensure_topic_active_or_create, find_entry_by_event_id_tx,
+    hash_workspace_file, init_topics_schema, insert_entry_row, load_single_state_slot_tx, next_seq,
+    record_state_slot_tx, row_to_binding, row_to_entry_compact, row_to_entry_full,
     row_to_state_slot, sanitize_turn_text, search_entries_tx, stamp_entry_author_tx,
-    topic_is_open_or_create, touch_session_tx, unix_now, upsert_file_touch_tx,
+    touch_session_tx, unix_now, upsert_file_touch_tx,
 };
 
 pub use self::resolve::{
-    detect_git_root, infer_auto_topic, normalize_topic, parse_topic_spec_list,
+    GitContext, detect_git_context, detect_git_root, infer_auto_topic, normalize_topic,
+    parse_slot_id, parse_topic_spec_list,
 };
 
 pub(super) const MAX_STATE_VALUE_BYTES: usize = 2_048;
@@ -48,57 +49,107 @@ pub(super) const MAX_FULL_BODY_BYTES: usize = 32_768;
 pub(super) const MAX_PROMPT_SUMMARY_BYTES: usize = 180;
 pub(super) const MAX_TURN_SUMMARY_BYTES: usize = 560;
 pub(super) const MAX_DELTA_TURN_PREVIEW_BYTES: usize = 140;
+pub(super) const MAX_DELTA_ITEM_PREVIEW_BYTES: usize = 240;
 pub(super) const MAX_RECALLED_PREVIEW_BYTES: usize = 140;
-pub(super) const MAX_BOOTSTRAP_BYTES: usize = 5_500;
-pub(super) const MAX_DELTA_BYTES: usize = 1_800;
+pub(super) const MAX_BOOTSTRAP_EXTRAS_BYTES: usize = 3_000;
+pub(super) const MAX_DELTA_BYTES: usize = 2_400;
+pub(super) const MAX_DELTA_ENTRIES: usize = 16;
 pub(super) const MAX_HASH_FILE_BYTES: u64 = 4 * 1024 * 1024;
 pub(super) const ACTIVE_SIBLING_WINDOW_SECS: i64 = 15 * 60;
 pub(super) const ACTIVE_EDIT_WINDOW_SECS: i64 = 10 * 60;
-pub(super) const DEDUPE_WINDOW_SECS: i64 = 30;
 pub(super) const DEFAULT_RECENT_TURNS: usize = 3;
-pub(super) const DEFAULT_HOT_FILES: usize = 10;
 pub(super) const DEFAULT_RECALL_HITS: usize = 2;
 
 #[derive(Debug, Error)]
 pub enum TopicError {
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
     #[error("invalid topic name: {0}")]
     InvalidTopic(String),
-    #[error("invalid state slot: {0}")]
-    InvalidSlot(String),
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+    #[error("topic '{0}' is read-only for this directory")]
+    ReadOnly(String),
     #[error("topic '{0}' is closed")]
-    TopicClosed(String),
-    #[error("entry not found: {topic}#{seq}")]
-    EntryNotFound { topic: String, seq: i64 },
-    #[error("blocked write: possible secret ({rule}) detected on line {line}")]
-    SecretDetected { rule: &'static str, line: usize },
-    #[error("topic store lock poisoned")]
+    Closed(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("unsupported schema: {0}")]
+    UnsupportedSchema(String),
+    #[error("secret detected in {field} ({rule} on line {line}); remove credentials before saving")]
+    SecretBlocked {
+        field: String,
+        rule: &'static str,
+        line: usize,
+    },
+    #[error("internal lock poisoned")]
     LockPoisoned,
-    #[error("i/o error: {0}")]
-    Io(#[from] std::io::Error),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "lowercase")]
+pub enum StateAuthority {
+    Human,
+    Agent,
+}
+
+impl StateAuthority {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::Agent => "agent",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateSlot {
+    pub topic: String,
+    pub slot_key: String,
+    pub kind: String,
+    pub value: String,
+    pub status: String,
+    pub author: String,
+    pub updated_seq: i64,
+    pub updated_at: i64,
+    pub prev_seq: i64,
+    pub authority: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub challenge: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub challenge_status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub challenge_author: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub challenge_reason: String,
+    pub challenge_seq: i64,
+    pub challenged: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SubscriptionMode {
-    Rw,
-    Ro,
+    ReadWrite,
+    ReadOnly,
 }
 
 impl SubscriptionMode {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Rw => "rw",
-            Self::Ro => "ro",
+            Self::ReadWrite => "rw",
+            Self::ReadOnly => "ro",
         }
     }
 
     pub fn parse(raw: &str) -> Self {
-        if raw.eq_ignore_ascii_case("ro") || raw.eq_ignore_ascii_case("read-only") {
-            Self::Ro
+        if raw.eq_ignore_ascii_case("ro") {
+            Self::ReadOnly
         } else {
-            Self::Rw
+            Self::ReadWrite
         }
     }
 }
@@ -116,99 +167,36 @@ pub struct FileTouch {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TopicOverview {
-    pub name: String,
-    pub status: String,
-    pub latest_seq: i64,
-    pub active_state_count: usize,
-    pub active_sessions: usize,
-    pub updated_at: i64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum StateAuthority {
-    Human,
-    #[default]
-    Agent,
-}
-
-impl StateAuthority {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Human => "human",
-            Self::Agent => "agent",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Self {
-        if raw.eq_ignore_ascii_case("human") {
-            Self::Human
-        } else {
-            Self::Agent
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StateSlot {
-    pub topic: String,
-    pub slot_key: String,
-    pub kind: String,
-    pub value: String,
-    pub status: String,
-    pub author: String,
-    pub updated_seq: i64,
-    pub updated_at: i64,
-    #[serde(default)]
-    pub prev_seq: i64,
-    #[serde(default)]
-    pub authority: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub reason: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub challenge: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub challenge_author: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub challenge_reason: String,
-    #[serde(default)]
-    pub challenge_seq: i64,
-    #[serde(default)]
-    pub challenged: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TopicEntry {
     pub topic: String,
     pub seq: i64,
-    pub author_session: String,
+    pub author: String,
     pub harness: String,
     pub kind: String,
-    pub prompt_summary: String,
+    pub slot_key: String,
     pub summary: String,
-    pub files: Vec<FileTouch>,
+    pub files: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub full_body: Option<String>,
+    pub body: Option<String>,
     pub created_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HotFile {
-    pub path: String,
-    pub read_count: i64,
-    pub edit_count: i64,
-    pub last_op: String,
-    pub last_author: String,
-    pub last_seq: i64,
+pub struct TopicOverview {
+    pub name: String,
+    pub status: String,
+    pub latest_seq: i64,
+    pub active_state_count: i64,
+    pub active_sessions: i64,
     pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FileConflict {
-    pub path: String,
-    pub other_session: String,
-    pub other_updated_at: i64,
+pub struct TopicBinding {
+    pub dir: String,
+    pub topic: String,
+    pub mode: SubscriptionMode,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -216,66 +204,47 @@ pub struct SessionPresence {
     pub session_id: String,
     pub harness: String,
     pub cwd: String,
+    pub branch: String,
     pub last_seen_seq: i64,
     pub last_activity: String,
     pub last_active_at: i64,
-    #[serde(default)]
-    pub active_edits: Vec<String>,
-    #[serde(default)]
-    pub active_reads: Vec<String>,
+    pub edited_files: Vec<String>,
+    pub read_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileConflict {
+    pub path: String,
+    pub other_session: String,
+    pub other_updated_at: i64,
+    pub edit_version: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TopicSearchHit {
     pub topic: String,
     pub seq: i64,
-    pub author_session: String,
-    pub harness: String,
+    pub author: String,
     pub kind: String,
-    pub prompt_summary: String,
     pub summary: String,
     pub snippet: String,
     pub created_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TopicBinding {
-    pub dir_path: String,
-    pub topic: String,
-    pub mode: SubscriptionMode,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BootstrapPacket {
     pub topic: String,
     pub latest_seq: i64,
-    #[serde(default)]
     pub conflicts: Vec<FileConflict>,
     pub state: Vec<StateSlot>,
-    pub hot_files: Vec<HotFile>,
     pub active_siblings: Vec<SessionPresence>,
     pub recent_entries: Vec<TopicEntry>,
     pub recalled_entries: Vec<TopicSearchHit>,
 }
 
-#[derive(Debug, Clone)]
-pub struct PublishTurnRequest<'a> {
-    pub topic: &'a str,
-    pub session_id: &'a str,
-    pub harness: &'a str,
-    pub cwd: &'a str,
-    pub kind: &'a str,
-    pub prompt: &'a str,
-    pub assistant_text: &'a str,
-    pub files: &'a [FileTouch],
-    pub reject_secrets: bool,
-}
-
-#[derive(Debug, Clone)]
 pub struct UpsertStateRequest<'a> {
     pub topic: &'a str,
-    pub kind: &'a str,
-    pub key: Option<&'a str>,
+    pub slot: &'a str,
     pub value: &'a str,
     pub status: &'a str,
     pub author_session: &'a str,
@@ -285,10 +254,18 @@ pub struct UpsertStateRequest<'a> {
     pub reason: Option<&'a str>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PollDelivery {
-    None,
-    Inject { is_bootstrap: bool, text: String },
+pub struct PublishTurnRequest<'a> {
+    pub topic: &'a str,
+    pub session_id: &'a str,
+    pub harness: &'a str,
+    pub cwd: &'a str,
+    pub kind: &'a str,
+    pub summary: &'a str,
+    pub prompt: &'a str,
+    pub body: &'a str,
+    pub files: &'a [FileTouch],
+    pub explicit: bool,
+    pub event_id: &'a str,
 }
 
 pub struct TopicStore {
@@ -297,216 +274,222 @@ pub struct TopicStore {
 
 impl TopicStore {
     pub fn open(db_path: &Path) -> Result<Self, TopicError> {
+        Self::open_with_timeout(db_path, DEFAULT_BUSY_TIMEOUT_MS)
+    }
+
+    pub fn open_for_hook(db_path: &Path) -> Result<Self, TopicError> {
+        Self::open_with_timeout(db_path, HOOK_BUSY_TIMEOUT_MS)
+    }
+
+    fn open_with_timeout(db_path: &Path, busy_timeout_ms: i64) -> Result<Self, TopicError> {
         ensure_private_state_dir(db_path)?;
-        let conn = Connection::open(db_path)?;
-        configure_connection(&conn)?;
-        init_topics_schema(&conn)?;
-        set_private_file_perms(db_path);
+        let mut conn = Connection::open(db_path)?;
+        configure_connection(&conn, busy_timeout_ms)?;
+        init_topics_schema(&mut conn)?;
+        set_private_file_perms(db_path)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
     }
 
-    pub fn upsert_state(&self, req: &UpsertStateRequest<'_>) -> Result<StateSlot, TopicError> {
-        let topic = normalize_topic(req.topic)?;
-        let kind = normalize_slot_kind(req.kind)?;
-        let status = normalize_slot_status(req.status)?;
-        let slot_key = normalize_slot_key(kind, req.key)?;
-        let value = req.value.trim();
-        if value.is_empty() {
-            return Err(TopicError::InvalidSlot("value must not be empty".into()));
-        }
-        if let Some(m) = secrets::scan(value) {
-            return Err(TopicError::SecretDetected {
-                rule: m.rule,
-                line: m.line,
-            });
-        }
-        let reason_raw = req.reason.map_or("", str::trim);
-        if !reason_raw.is_empty()
-            && let Some(m) = secrets::scan(reason_raw)
+    pub fn ensure_topic_writable_for_cwd(&self, cwd: &Path, topic: &str) -> Result<(), TopicError> {
+        let normalized = normalize_topic(topic)?;
+        let subs = self.resolve_topics_for_cwd(cwd)?;
+        if subs
+            .iter()
+            .any(|s| s.topic == normalized && s.mode == SubscriptionMode::ReadOnly)
         {
-            return Err(TopicError::SecretDetected {
-                rule: m.rule,
-                line: m.line,
-            });
+            return Err(TopicError::ReadOnly(normalized));
         }
-        let value_bounded = truncate_utf8(value, MAX_STATE_VALUE_BYTES);
-        let reason_bounded = compact_one_line(reason_raw, MAX_REASON_BYTES);
+        Ok(())
+    }
+
+    pub fn upsert_state(&self, req: &UpsertStateRequest<'_>) -> Result<StateSlot, TopicError> {
+        let validated = validate_state_request(req)?;
+        let branch = if req.cwd.is_empty() {
+            String::new()
+        } else {
+            detect_git_branch(Path::new(req.cwd))
+        };
         let now = unix_now();
 
-        let mut guard = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
-        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        ensure_topic_open(&tx, &topic, now)?;
+        let mut conn = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !ensure_topic_active_or_create(&tx, &validated.topic, now)? {
+            return Err(TopicError::Closed(validated.topic));
+        }
+        let existing = load_single_state_slot_tx(&tx, &validated.topic, &validated.slot_key)?;
 
-        let existing = load_single_state_slot_tx(&tx, &topic, &slot_key)?;
-        if let Some(cur) = &existing
+        if let Some(cur) = existing.as_ref()
             && cur.authority == "human"
-            && cur.status == "active"
             && req.authority == StateAuthority::Agent
-            && (cur.value != value_bounded || cur.status != status)
         {
-            let challenged = apply_slot_challenge_tx(
+            if cur.status == validated.status && cur.value == validated.value {
+                tx.commit()?;
+                return Ok(cur.clone());
+            }
+            let slot = apply_slot_challenge_tx(
                 &tx,
-                cur,
                 &SlotChallengeWrite {
-                    topic: &topic,
-                    slot_key: &slot_key,
-                    proposed_value: &value_bounded,
-                    reason: &reason_bounded,
-                    author_session: req.author_session,
+                    topic: &validated.topic,
+                    slot_key: &validated.slot_key,
+                    kind: validated.kind,
+                    current: cur,
+                    proposed_value: &validated.value,
+                    proposed_status: validated.status,
+                    author: req.author_session,
                     harness: req.harness,
                     cwd: req.cwd,
-                    seq: next_seq(&tx, &topic)?,
+                    branch: &branch,
+                    reason: &validated.reason,
                     now,
                 },
             )?;
             tx.commit()?;
-            return Ok(challenged);
+            return Ok(slot);
         }
 
-        let (prev_value, prev_seq) = existing
-            .as_ref()
-            .map_or_else(Default::default, |cur| (cur.value.clone(), cur.updated_seq));
-        let seq = next_seq(&tx, &topic)?;
-        record_state_slot_tx(
+        let prev_seq = existing.as_ref().map_or(0, |s| s.updated_seq);
+        let seq = next_seq(&tx, &validated.topic)?;
+        let slot = record_state_slot_tx(
             &tx,
             &StateWrite {
-                topic: &topic,
-                slot_key: &slot_key,
-                kind,
-                value: &value_bounded,
-                status,
-                author_session: req.author_session,
+                topic: &validated.topic,
+                slot_key: &validated.slot_key,
+                kind: validated.kind,
+                value: &validated.value,
+                status: validated.status,
+                author: req.author_session,
+                harness: req.harness,
+                seq,
+                now,
+                prev_seq,
+                authority: req.authority.as_str(),
+                reason: &validated.reason,
+            },
+        )?;
+        touch_session_tx(
+            &tx,
+            &SessionTouch {
+                session_id: req.author_session,
+                topic: &validated.topic,
                 harness: req.harness,
                 cwd: req.cwd,
-                authority: req.authority.as_str(),
-                reason: &reason_bounded,
-                seq,
-                prev_value: &prev_value,
-                prev_seq,
+                branch: &branch,
+                activity: &format!("set {}", validated.slot_key),
                 now,
             },
         )?;
         tx.commit()?;
-
-        Ok(StateSlot {
-            topic,
-            slot_key,
-            kind: kind.to_string(),
-            value: value_bounded,
-            status: status.to_string(),
-            author: req.author_session.to_string(),
-            updated_seq: seq,
-            updated_at: now,
-            prev_seq,
-            authority: req.authority.as_str().to_string(),
-            reason: reason_bounded,
-            challenge: String::new(),
-            challenge_author: String::new(),
-            challenge_reason: String::new(),
-            challenge_seq: 0,
-            challenged: false,
-        })
+        Ok(slot)
     }
 
     pub fn publish_turn(
         &self,
         req: &PublishTurnRequest<'_>,
     ) -> Result<Option<TopicEntry>, TopicError> {
-        let topic = normalize_topic(req.topic)?;
-        let raw_prompt = req.prompt.trim();
-        let raw_body = req.assistant_text.trim();
-        if raw_prompt.is_empty() && raw_body.is_empty() && req.files.is_empty() {
+        let Some(prepared) = prepare_turn_request(req)? else {
             return Ok(None);
-        }
-        let (clean_prompt, clean_body) =
-            sanitize_turn_text(raw_prompt, raw_body, req.reject_secrets)?;
-        let prompt_summary = compact_one_line(&clean_prompt, MAX_PROMPT_SUMMARY_BYTES);
-        let summary = build_turn_summary(&clean_body, req.files);
-        let full_body = build_full_body(&clean_prompt, &clean_body);
+        };
         let now = unix_now();
 
-        let mut guard = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
-        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        ensure_topic_open(&tx, &topic, now)?;
-
-        if merge_recent_duplicate_tx(
-            &tx,
-            &DuplicateMerge {
-                topic: &topic,
-                author_session: req.session_id,
-                cwd: req.cwd,
-                kind: req.kind,
-                prompt_summary: &prompt_summary,
-                summary: &summary,
-                full_body: &full_body,
-                files: req.files,
-                now,
-            },
-        )? {
-            tx.commit()?;
-            return Ok(None);
+        let mut conn = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !ensure_topic_active_or_create(&tx, &prepared.topic, now)? {
+            return if req.explicit {
+                Err(TopicError::Closed(prepared.topic))
+            } else {
+                tx.commit()?;
+                Ok(None)
+            };
         }
 
-        let seq = next_seq(&tx, &topic)?;
+        if let Some(existing) =
+            find_entry_by_event_id_tx(&tx, &prepared.topic, req.session_id, req.event_id)?
+        {
+            tx.commit()?;
+            return Ok(Some(existing));
+        }
+
+        let seq = next_seq(&tx, &prepared.topic)?;
+        let kind = if req.kind.is_empty() {
+            "turn"
+        } else {
+            req.kind
+        };
         insert_entry_row(
             &tx,
             &EntryRow {
-                topic: &topic,
+                topic: &prepared.topic,
                 seq,
-                author_session: req.session_id,
+                author: req.session_id,
                 harness: req.harness,
-                kind: req.kind,
-                prompt_summary: &prompt_summary,
-                summary: &summary,
-                files: req.files,
-                full_body: &full_body,
+                kind,
+                slot_key: "",
+                summary: &prepared.summary,
+                files_json: &prepared.files_json,
+                body: &prepared.full_body,
+                event_id: req.event_id,
                 now,
             },
+            true,
         )?;
-        for touch in req.files {
-            upsert_file_touch_tx(
-                &tx,
-                &FileTouchWrite {
-                    topic: &topic,
-                    touch,
-                    author: req.session_id,
-                    cwd: req.cwd,
-                    seq,
-                    now,
-                },
-            )?;
+
+        if !prepared.checkout_root.is_empty() {
+            for f in &prepared.clean_files {
+                let h = prepared
+                    .hashes
+                    .get(&f.path)
+                    .cloned()
+                    .unwrap_or(FileHashResult {
+                        hash: String::new(),
+                        state: "unreadable",
+                    });
+                upsert_file_touch_tx(
+                    &tx,
+                    &PrecomputedFileTouch {
+                        topic: &prepared.topic,
+                        session_id: req.session_id,
+                        checkout_root: &prepared.checkout_root,
+                        path: &f.path,
+                        op: &f.op,
+                        hash: &h.hash,
+                        state: h.state,
+                        now,
+                    },
+                )?;
+            }
         }
-        let activity = format!("turn #{seq}");
+
+        let activity = if prepared.file_paths.is_empty() {
+            compact_one_line(&prepared.summary, 80)
+        } else {
+            format!("touched {}", prepared.file_paths.join(", "))
+        };
         touch_session_tx(
             &tx,
             &SessionTouch {
                 session_id: req.session_id,
-                topic: &topic,
+                topic: &prepared.topic,
                 harness: req.harness,
                 cwd: req.cwd,
-                seen_seq: Some(seq),
-                activity: Some(&activity),
+                branch: &prepared.branch,
+                activity: &activity,
                 now,
             },
-        )?;
-        tx.execute(
-            "UPDATE topics SET updated_at = ?1 WHERE name = ?2",
-            params![now, topic],
         )?;
         tx.commit()?;
 
         Ok(Some(TopicEntry {
-            topic,
+            topic: prepared.topic,
             seq,
-            author_session: req.session_id.to_string(),
+            author: req.session_id.to_string(),
             harness: req.harness.to_string(),
-            kind: req.kind.to_string(),
-            prompt_summary,
-            summary,
-            files: req.files.to_vec(),
-            full_body: Some(full_body),
+            kind: kind.to_string(),
+            slot_key: String::new(),
+            summary: prepared.summary,
+            files: prepared.file_paths,
+            body: None,
             created_at: now,
         }))
     }
@@ -517,38 +500,66 @@ impl TopicStore {
         session_id: &str,
         harness: &str,
         cwd: &str,
-        touches: &[FileTouch],
+        files: &[FileTouch],
     ) -> Result<(), TopicError> {
-        if touches.is_empty() || topics.is_empty() {
+        let clean_files = sanitize_file_touches(files, false)?;
+        if clean_files.is_empty() || topics.is_empty() {
             return Ok(());
         }
+        let checkout_root = detect_checkout_root_string(Path::new(cwd));
+        let branch = detect_git_branch(Path::new(cwd));
+        let mut precomputed_hashes: HashMap<String, FileHashResult> = HashMap::new();
+        for f in &clean_files {
+            precomputed_hashes
+                .entry(f.path.clone())
+                .or_insert_with(|| hash_workspace_file(&checkout_root, &f.path));
+        }
+
         let now = unix_now();
-        let mut guard = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
-        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut conn = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for sub in topics {
-            if sub.mode == SubscriptionMode::Ro {
+            if sub.mode == SubscriptionMode::ReadOnly {
                 continue;
             }
             let Ok(topic) = normalize_topic(&sub.topic) else {
                 continue;
             };
-            if !topic_is_open_or_create(&tx, &topic, now)? {
+            if !ensure_topic_active_or_create(&tx, &topic, now)? {
                 continue;
             }
-            let latest = current_max_seq(&tx, &topic)?;
-            for touch in touches {
+            for f in &clean_files {
+                let h = precomputed_hashes
+                    .get(&f.path)
+                    .cloned()
+                    .unwrap_or(FileHashResult {
+                        hash: String::new(),
+                        state: "unreadable",
+                    });
                 upsert_file_touch_tx(
                     &tx,
-                    &FileTouchWrite {
+                    &PrecomputedFileTouch {
                         topic: &topic,
-                        touch,
-                        author: session_id,
-                        cwd,
-                        seq: latest,
+                        session_id,
+                        checkout_root: &checkout_root,
+                        path: &f.path,
+                        op: &f.op,
+                        hash: &h.hash,
+                        state: h.state,
                         now,
                     },
                 )?;
             }
+            let summary_paths: Vec<&str> = clean_files
+                .iter()
+                .take(3)
+                .map(|f| f.path.as_str())
+                .collect();
+            let op_word = if clean_files.iter().any(|f| f.op == "edit") {
+                "editing"
+            } else {
+                "reading"
+            };
             touch_session_tx(
                 &tx,
                 &SessionTouch {
@@ -556,8 +567,8 @@ impl TopicStore {
                     topic: &topic,
                     harness,
                     cwd,
-                    seen_seq: None,
-                    activity: None,
+                    branch: &branch,
+                    activity: &format!("{op_word} {}", summary_paths.join(", ")),
                     now,
                 },
             )?;
@@ -566,179 +577,142 @@ impl TopicStore {
         Ok(())
     }
 
-    pub fn register_session(
+    /// Deliver either a Late-Entrance Bootstrap Packet (first prompt) or lossless unseen sibling deltas.
+    pub fn poll_for_prompt(
         &self,
         topics: &[TopicSubscription],
         session_id: &str,
         harness: &str,
         cwd: &str,
-    ) -> Result<(), TopicError> {
-        let now = unix_now();
-        let mut guard = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
-        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for sub in topics {
-            let Ok(topic) = normalize_topic(&sub.topic) else {
-                continue;
-            };
-            let exists: Option<i64> = tx
-                .query_row(
-                    "SELECT 1 FROM topics WHERE name = ?1",
-                    params![topic],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if exists.is_some() {
-                tx.execute(
-                    "INSERT INTO topic_sessions
-                        (session_id, topic, harness, cwd, last_seen_seq, bootstrapped, last_activity, last_active_at)
-                     VALUES (?1, ?2, ?3, ?4, 0, 0, '', ?5)
-                     ON CONFLICT(session_id, topic) DO UPDATE SET
-                        harness = excluded.harness,
-                        cwd = excluded.cwd,
-                        last_active_at = excluded.last_active_at",
-                    params![session_id, topic, harness, cwd, now],
-                )?;
-            }
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Deliver either a compacted Late-Entrance Bootstrap Packet (first prompt) or unseen sibling deltas.
-    pub fn poll_for_prompt(
-        &self,
-        session_id: &str,
-        harness: &str,
-        cwd: &str,
-        subscriptions: &[TopicSubscription],
         user_prompt: &str,
-    ) -> Result<PollDelivery, TopicError> {
-        if subscriptions.is_empty() {
-            return Ok(PollDelivery::None);
+    ) -> Result<Option<String>, TopicError> {
+        if topics.is_empty() {
+            return Ok(None);
         }
+        let checkout_root = detect_checkout_root_string(Path::new(cwd));
+        let branch = detect_git_branch(Path::new(cwd));
         let now = unix_now();
-        let mut bootstrap_sections = Vec::new();
-        let mut delta_sections = Vec::new();
-
-        let mut guard = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
-        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let per_topic_delta_budget = (MAX_DELTA_BYTES / subscriptions.len().max(1)).max(900);
         let ctx = PollContext {
             session_id,
             harness,
             cwd,
+            checkout_root: &checkout_root,
+            branch: &branch,
             user_prompt,
-            delta_budget: per_topic_delta_budget,
             now,
         };
-        for sub in subscriptions {
-            match poll_single_topic_tx(&tx, sub, &ctx)? {
-                SingleTopicPoll::None => {}
-                SingleTopicPoll::Bootstrap(section) => bootstrap_sections.push(section),
-                SingleTopicPoll::Delta(section) => delta_sections.push(section),
+
+        let mut conn = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
+        let read_tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let mut bootstrap_sections = Vec::new();
+        let mut delta_sections = Vec::new();
+        let mut commits = Vec::new();
+        let mut remaining_delta_budget = MAX_DELTA_BYTES;
+
+        for sub in topics {
+            match plan_single_topic_tx(&read_tx, sub, &ctx, remaining_delta_budget)? {
+                SingleTopicPlan::None(commit) => {
+                    if let Some(c) = commit {
+                        commits.push(c);
+                    }
+                }
+                SingleTopicPlan::Bootstrap(md, commit) => {
+                    bootstrap_sections.push(md);
+                    commits.push(commit);
+                }
+                SingleTopicPlan::Delta(md, commit) => {
+                    remaining_delta_budget = remaining_delta_budget.saturating_sub(md.len() + 2);
+                    delta_sections.push(md);
+                    commits.push(commit);
+                }
             }
         }
-        tx.commit()?;
+        read_tx.commit()?;
+
+        if !commits.is_empty() {
+            let write_tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            commit_prompt_commits_tx(&write_tx, &ctx, &commits)?;
+            write_tx.commit()?;
+        }
 
         Ok(combine_poll_sections(&bootstrap_sections, &delta_sections))
     }
 
-    /// Check right before an edit tool runs for active file conflicts or unseen high-severity state changes.
+    /// Check right before an edit tool runs for active file conflicts, disk drift, or unseen state changes.
     pub fn check_pre_edit(
         &self,
+        topics: &[TopicSubscription],
         session_id: &str,
         harness: &str,
         cwd: &str,
-        subscriptions: &[TopicSubscription],
         edit_paths: &[String],
     ) -> Result<Option<String>, TopicError> {
-        if subscriptions.is_empty() || edit_paths.is_empty() {
+        if topics.is_empty() || edit_paths.is_empty() {
             return Ok(None);
         }
+        let checkout_root = detect_checkout_root_string(Path::new(cwd));
+        let branch = detect_git_branch(Path::new(cwd));
+        let mut precomputed_hashes: HashMap<String, FileHashResult> = HashMap::new();
+        for path in edit_paths {
+            precomputed_hashes
+                .entry(path.clone())
+                .or_insert_with(|| hash_workspace_file(&checkout_root, path));
+        }
+
         let now = unix_now();
-        let mut guard = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
+        let mut conn = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
+        let read_tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let mut pending = Vec::new();
-        for sub in subscriptions {
-            if let Some(alert) = scan_pre_edit_topic(&guard, sub, session_id, cwd, edit_paths, now)?
-            {
-                pending.push(alert);
+        for sub in topics {
+            if let Some(p) = scan_pre_edit_topic(
+                &read_tx,
+                sub,
+                session_id,
+                &checkout_root,
+                edit_paths,
+                &precomputed_hashes,
+                now,
+            )? {
+                pending.push(p);
             }
         }
+        read_tx.commit()?;
+
         if pending.is_empty() {
             return Ok(None);
         }
 
-        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut sections = Vec::with_capacity(pending.len());
-        for item in &pending {
-            commit_pre_edit_pending_tx(&tx, item, session_id, harness, cwd, now)?;
-            sections.push(item.rendered.clone());
-        }
-        tx.commit()?;
+        let write_tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        commit_pre_edit_pending_tx(
+            &write_tx,
+            &PreEditSession {
+                session_id,
+                harness,
+                cwd,
+                checkout_root: &checkout_root,
+                branch: &branch,
+                now,
+            },
+            &pending,
+        )?;
+        write_tx.commit()?;
 
-        let mut body = sections.join("\n\n");
-        body.push_str(
-            "\n\nReview the changes above, read modified files if needed, then retry your edit.",
-        );
-        Ok(Some(body))
+        let sections: Vec<&str> = pending.iter().map(|p| p.rendered.as_str()).collect();
+        Ok(Some(sections.join("\n\n")))
     }
 
-    /// Stamp a real session author onto a recent MCP `stdio` entry identified by `(topic, seq)`.
+    /// Stamp a real session author onto a recent MCP entry identified by an exact `(topic, seq)` write receipt.
     pub fn stamp_entry_author(
         &self,
         topic_raw: &str,
         seq: i64,
-        session_id: &str,
+        author_session: &str,
         harness: &str,
-        cwd: &str,
     ) -> Result<bool, TopicError> {
-        if seq <= 0 || is_transport_caller(session_id, harness) {
-            return Ok(false);
-        }
         let topic = normalize_topic(topic_raw)?;
-        let now = unix_now();
-        let mut guard = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
-        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let updated = stamp_entry_author_tx(&tx, &topic, seq, session_id, harness, cwd, now)?;
-        tx.commit()?;
-        Ok(updated)
-    }
-
-    /// Stamp a real session author onto the most recent MCP `stdio` state write for `(topic, kind, key)`.
-    pub fn stamp_recent_slot_author(
-        &self,
-        topic_raw: &str,
-        kind_raw: &str,
-        key: Option<&str>,
-        session_id: &str,
-        harness: &str,
-        cwd: &str,
-    ) -> Result<bool, TopicError> {
-        if is_transport_caller(session_id, harness) {
-            return Ok(false);
-        }
-        let topic = normalize_topic(topic_raw)?;
-        let kind = normalize_slot_kind(kind_raw)?;
-        let slot_key = normalize_slot_key(kind, key)?;
-        let now = unix_now();
-        let mut guard = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
-        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let recent_seq: Option<i64> = tx
-            .query_row(
-                "SELECT seq FROM topic_entries
-                 WHERE topic = ?1 AND kind = 'state' AND prompt_summary = ?2
-                   AND author_session = 'stdio' AND harness = 'mcp'
-                   AND created_at >= ?3
-                 ORDER BY seq DESC
-                 LIMIT 1",
-                params![topic, slot_key, now - 20],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let updated = match recent_seq {
-            Some(seq) => stamp_entry_author_tx(&tx, &topic, seq, session_id, harness, cwd, now)?,
-            None => false,
-        };
+        let mut conn = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = stamp_entry_author_tx(&tx, &topic, seq, author_session, harness)?;
         tx.commit()?;
         Ok(updated)
     }
@@ -749,23 +723,35 @@ impl TopicStore {
         query: Option<&str>,
     ) -> Result<BootstrapPacket, TopicError> {
         let topic = normalize_topic(topic_raw)?;
-        let now = unix_now();
-        let guard = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
-        build_bootstrap_packet_tx(&guard, &topic, "", query.unwrap_or(""), now)
+        let conn = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
+        build_bootstrap_packet_tx(&conn, &topic, "", "", query.unwrap_or(""), unix_now())
+    }
+
+    pub fn render_topic_markdown(
+        &self,
+        topic_raw: &str,
+        query: Option<&str>,
+    ) -> Result<String, TopicError> {
+        let packet = self.bootstrap_snapshot(topic_raw, query)?;
+        Ok(render_bootstrap_markdown(
+            &packet,
+            SubscriptionMode::ReadWrite,
+            unix_now(),
+        ))
     }
 
     pub fn read_entry(&self, topic_raw: &str, seq: i64) -> Result<TopicEntry, TopicError> {
         let topic = normalize_topic(topic_raw)?;
-        let guard = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
-        let row = guard
+        let conn = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
+        let entry = conn
             .query_row(
-                "SELECT topic, seq, author_session, harness, kind, prompt_summary, summary, files_json, full_body, created_at
+                "SELECT topic, seq, author, harness, kind, slot_key, summary, files_json, created_at, body
                  FROM topic_entries WHERE topic = ?1 AND seq = ?2",
                 params![topic, seq],
                 row_to_entry_full,
             )
             .optional()?;
-        row.ok_or(TopicError::EntryNotFound { topic, seq })
+        entry.ok_or_else(|| TopicError::NotFound(format!("entry {topic}#{seq}")))
     }
 
     pub fn read_since(
@@ -775,22 +761,19 @@ impl TopicStore {
         limit: usize,
     ) -> Result<Vec<TopicEntry>, TopicError> {
         let topic = normalize_topic(topic_raw)?;
-        let limit = limit.clamp(1, 50);
-        let guard = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
-        let mut stmt = guard.prepare(
-            "SELECT topic, seq, author_session, harness, kind, prompt_summary, summary, files_json, full_body, created_at
+        let conn = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
+        let cap = i64::try_from(limit.clamp(1, 50)).unwrap_or(20);
+        let mut stmt = conn.prepare(
+            "SELECT topic, seq, author, harness, kind, slot_key, summary, files_json, created_at
              FROM topic_entries
              WHERE topic = ?1 AND seq > ?2
              ORDER BY seq ASC
              LIMIT ?3",
         )?;
-        let rows = stmt.query_map(
-            params![topic, since_seq, i64::try_from(limit).unwrap_or(50)],
-            row_to_entry_compact,
-        )?;
+        let rows = stmt.query_map(params![topic, since_seq, cap], row_to_entry_compact)?;
         let mut out = Vec::new();
-        for item in rows {
-            out.push(item?);
+        for row in rows {
+            out.push(row?);
         }
         Ok(out)
     }
@@ -801,85 +784,72 @@ impl TopicStore {
         query: &str,
         limit: usize,
     ) -> Result<Vec<TopicSearchHit>, TopicError> {
-        let topic = match topic_raw.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(t) => Some(normalize_topic(t)?),
-            None => None,
+        let topic = match topic_raw {
+            Some(raw) if !raw.trim().is_empty() => Some(normalize_topic(raw)?),
+            _ => None,
         };
-        let guard = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
-        search_entries_tx(
-            &guard,
-            topic.as_deref(),
-            query,
-            &HashSet::new(),
-            false,
-            limit.clamp(1, 25),
-        )
+        let conn = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
+        search_entries_tx(&conn, topic.as_deref(), query, limit).map_err(TopicError::from)
     }
 
     pub fn list_topics(&self, include_closed: bool) -> Result<Vec<TopicOverview>, TopicError> {
-        let now = unix_now();
-        let active_cutoff = now - ACTIVE_SIBLING_WINDOW_SECS;
-        let guard = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
-        let sql = if include_closed {
-            "SELECT t.name, t.status, t.updated_at,
+        let conn = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
+        let cutoff = unix_now() - ACTIVE_SIBLING_WINDOW_SECS;
+        let show_all = i64::from(include_closed);
+        let mut stmt = conn.prepare(
+            "SELECT t.name, t.status,
                     COALESCE((SELECT MAX(seq) FROM topic_entries e WHERE e.topic = t.name), 0),
                     (SELECT COUNT(*) FROM topic_state s WHERE s.topic = t.name AND s.status = 'active'),
-                    (SELECT COUNT(*) FROM topic_sessions sess
-                     WHERE sess.topic = t.name
-                       AND sess.harness NOT IN ('mcp', 'cli')
-                       AND sess.last_active_at >= ?1)
+                    (SELECT COUNT(*) FROM topic_sessions se WHERE se.topic = t.name AND se.last_active_at >= ?1),
+                    t.updated_at
              FROM topics t
-             ORDER BY t.updated_at DESC"
-        } else {
-            "SELECT t.name, t.status, t.updated_at,
-                    COALESCE((SELECT MAX(seq) FROM topic_entries e WHERE e.topic = t.name), 0),
-                    (SELECT COUNT(*) FROM topic_state s WHERE s.topic = t.name AND s.status = 'active'),
-                    (SELECT COUNT(*) FROM topic_sessions sess
-                     WHERE sess.topic = t.name
-                       AND sess.harness NOT IN ('mcp', 'cli')
-                       AND sess.last_active_at >= ?1)
-             FROM topics t
-             WHERE t.status = 'active'
-             ORDER BY t.updated_at DESC"
-        };
-        let mut stmt = guard.prepare(sql)?;
-        let rows = stmt.query_map(params![active_cutoff], |r| {
+             WHERE (?2 != 0 OR t.status = 'active')
+             ORDER BY t.updated_at DESC",
+        )?;
+        let rows = stmt.query_map(params![cutoff, show_all], |r| {
             Ok(TopicOverview {
                 name: r.get(0)?,
                 status: r.get(1)?,
-                updated_at: r.get(2)?,
-                latest_seq: r.get(3)?,
-                active_state_count: usize::try_from(r.get::<_, i64>(4)?.max(0)).unwrap_or(0),
-                active_sessions: usize::try_from(r.get::<_, i64>(5)?.max(0)).unwrap_or(0),
+                latest_seq: r.get(2)?,
+                active_state_count: r.get(3)?,
+                active_sessions: r.get(4)?,
+                updated_at: r.get(5)?,
             })
         })?;
-        let mut out = Vec::new();
-        for item in rows {
-            out.push(item?);
-        }
-        Ok(out)
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(TopicError::from)
     }
 
-    pub fn close_topic(&self, topic_raw: &str) -> Result<bool, TopicError> {
+    /// Permanently delete a topic and all its stored turns, state, presence, and bindings.
+    pub fn purge_topic(&self, topic_raw: &str) -> Result<bool, TopicError> {
         let topic = normalize_topic(topic_raw)?;
-        let now = unix_now();
-        let guard = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
-        let rows = guard.execute(
-            "UPDATE topics SET status = 'closed', updated_at = ?1 WHERE name = ?2",
-            params![now, topic],
+        let mut conn = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM topic_entries_fts WHERE rowid IN (SELECT id FROM topic_entries WHERE topic = ?1)",
+            params![topic],
         )?;
-        Ok(rows > 0)
-    }
-
-    pub fn reopen_topic(&self, topic_raw: &str) -> Result<bool, TopicError> {
-        let topic = normalize_topic(topic_raw)?;
-        let now = unix_now();
-        let guard = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
-        let rows = guard.execute(
-            "UPDATE topics SET status = 'active', updated_at = ?1 WHERE name = ?2",
-            params![now, topic],
+        tx.execute("DELETE FROM topic_entries WHERE topic = ?1", params![topic])?;
+        tx.execute("DELETE FROM topic_state WHERE topic = ?1", params![topic])?;
+        tx.execute(
+            "DELETE FROM topic_sessions WHERE topic = ?1",
+            params![topic],
         )?;
-        Ok(rows > 0)
+        tx.execute(
+            "DELETE FROM topic_session_files WHERE topic = ?1",
+            params![topic],
+        )?;
+        tx.execute(
+            "DELETE FROM topic_conflict_acks WHERE topic = ?1",
+            params![topic],
+        )?;
+        tx.execute(
+            "DELETE FROM topic_bindings WHERE topic = ?1",
+            params![topic],
+        )?;
+        let removed = tx.execute("DELETE FROM topics WHERE name = ?1", params![topic])?;
+        tx.commit()?;
+        Ok(removed > 0)
     }
 
     pub fn bind_directory(
@@ -889,22 +859,22 @@ impl TopicStore {
         mode: SubscriptionMode,
     ) -> Result<TopicBinding, TopicError> {
         let topic = normalize_topic(topic_raw)?;
-        let canonical = canonical_dir_string(dir)?;
+        let dir_str = canonical_dir_string(dir)?;
         let now = unix_now();
-        let mut guard = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
-        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        ensure_topic_open(&tx, &topic, now)?;
+        let mut conn = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
-            "INSERT INTO topic_bindings (dir_path, topic, mode)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(dir_path, topic) DO UPDATE SET mode = excluded.mode",
-            params![canonical, topic, mode.as_str()],
+            "INSERT INTO topic_bindings (dir, topic, mode, created_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(dir, topic) DO UPDATE SET mode = excluded.mode",
+            params![dir_str, topic, mode.as_str(), now],
         )?;
         tx.commit()?;
         Ok(TopicBinding {
-            dir_path: canonical,
+            dir: dir_str,
             topic,
             mode,
+            created_at: now,
         })
     }
 
@@ -913,45 +883,34 @@ impl TopicStore {
         dir: &Path,
         topic_raw: Option<&str>,
     ) -> Result<usize, TopicError> {
-        let canonical = canonical_dir_string(dir)?;
-        let guard = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
+        let dir_str = canonical_dir_string(dir)?;
+        let conn = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
         let removed = if let Some(raw) = topic_raw {
             let topic = normalize_topic(raw)?;
-            guard.execute(
-                "DELETE FROM topic_bindings WHERE dir_path = ?1 AND topic = ?2",
-                params![canonical, topic],
+            conn.execute(
+                "DELETE FROM topic_bindings WHERE dir = ?1 AND topic = ?2",
+                params![dir_str, topic],
             )?
         } else {
-            guard.execute(
-                "DELETE FROM topic_bindings WHERE dir_path = ?1",
-                params![canonical],
+            conn.execute(
+                "DELETE FROM topic_bindings WHERE dir = ?1",
+                params![dir_str],
             )?
         };
         Ok(removed)
     }
 
     pub fn list_bindings(&self, dir: Option<&Path>) -> Result<Vec<TopicBinding>, TopicError> {
-        let guard = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
-        let mut out = Vec::new();
-        if let Some(d) = dir {
-            let canonical = canonical_dir_string(d)?;
-            let mut stmt = guard.prepare(
-                "SELECT dir_path, topic, mode FROM topic_bindings WHERE dir_path = ?1 ORDER BY topic ASC",
-            )?;
-            let rows = stmt.query_map(params![canonical], row_to_binding)?;
-            for item in rows {
-                out.push(item?);
-            }
-        } else {
-            let mut stmt = guard.prepare(
-                "SELECT dir_path, topic, mode FROM topic_bindings ORDER BY dir_path ASC, topic ASC",
-            )?;
-            let rows = stmt.query_map([], row_to_binding)?;
-            for item in rows {
-                out.push(item?);
-            }
-        }
-        Ok(out)
+        let dir_filter = dir.map(canonical_dir_string).transpose()?;
+        let conn = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT dir, topic, mode, created_at FROM topic_bindings
+             WHERE (?1 IS NULL OR dir = ?1)
+             ORDER BY dir ASC, topic ASC",
+        )?;
+        stmt.query_map(params![dir_filter], row_to_binding)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(TopicError::from)
     }
 
     /// Resolve active topic subscriptions for a working directory in deterministic precedence order.
@@ -962,62 +921,57 @@ impl TopicStore {
                 return Ok(parsed);
             }
         }
-
-        let canonical_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-
-        if let Some(file_subs) = read_nearest_topics_file(&canonical_cwd) {
-            return Ok(file_subs);
-        }
-
-        let bound = self.lookup_bound_topics(&canonical_cwd)?;
+        let bound = self.lookup_bound_topics(cwd)?;
         if !bound.is_empty() {
             return Ok(bound);
         }
-
-        if let Some(auto_topic) = infer_auto_topic(&canonical_cwd) {
+        if let Some(auto) = infer_auto_topic(cwd) {
             return Ok(vec![TopicSubscription {
-                topic: auto_topic,
-                mode: SubscriptionMode::Rw,
+                topic: auto,
+                mode: SubscriptionMode::ReadWrite,
             }]);
         }
         Ok(Vec::new())
     }
 
     fn lookup_bound_topics(&self, cwd: &Path) -> Result<Vec<TopicSubscription>, TopicError> {
-        let guard = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
-        let mut current = Some(cwd);
-        while let Some(dir) = current {
-            let dir_str = dir.to_string_lossy().into_owned();
-            let mut stmt = guard.prepare(
-                "SELECT topic, mode FROM topic_bindings WHERE dir_path = ?1 ORDER BY topic ASC",
-            )?;
-            let rows = stmt.query_map(params![dir_str], |r| {
-                let topic: String = r.get(0)?;
-                let mode_str: String = r.get(1)?;
-                Ok(TopicSubscription {
-                    topic,
-                    mode: SubscriptionMode::parse(&mode_str),
-                })
-            })?;
-            let mut found = Vec::new();
-            for item in rows {
-                found.push(item?);
+        let canon = canonical_dir_string(cwd)?;
+        let conn = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT dir, topic, mode FROM topic_bindings ORDER BY length(dir) DESC, topic ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut best_len: Option<usize> = None;
+        let mut matched = Vec::new();
+        for (dir, topic, mode) in rows {
+            let is_match = canon == dir
+                || (canon.starts_with(&dir)
+                    && canon
+                        .as_bytes()
+                        .get(dir.len())
+                        .is_some_and(|&b| b == b'/' || b == b'\\'));
+            if !is_match {
+                continue;
             }
-            if !found.is_empty() {
-                return Ok(found);
+            match best_len {
+                None => best_len = Some(dir.len()),
+                Some(len) if dir.len() < len => break,
+                Some(_) => {}
             }
-            current = dir.parent();
+            matched.push(TopicSubscription {
+                topic,
+                mode: SubscriptionMode::parse(&mode),
+            });
         }
-        Ok(Vec::new())
-    }
-
-    pub fn render_topic_markdown(&self, topic_raw: &str) -> Result<String, TopicError> {
-        let packet = self.bootstrap_snapshot(topic_raw, None)?;
-        Ok(render_bootstrap_markdown(
-            &packet,
-            SubscriptionMode::Rw,
-            unix_now(),
-        ))
+        Ok(matched)
     }
 
     /// Promote a pending agent challenge on a human-authority slot to the new human truth.
@@ -1028,60 +982,63 @@ impl TopicStore {
         cwd: &str,
     ) -> Result<StateSlot, TopicError> {
         let topic = normalize_topic(topic_raw)?;
-        let slot_key = slot_key_raw.trim().to_ascii_lowercase();
-        let now = unix_now();
-        let mut guard = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
-        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        ensure_topic_open(&tx, &topic, now)?;
-        let Some(cur) = load_single_state_slot_tx(&tx, &topic, &slot_key)? else {
-            return Err(TopicError::InvalidSlot(format!(
-                "slot '{slot_key}' not found on topic '{topic}'"
-            )));
+        let (_, slot_key) = parse_slot_id(slot_key_raw)?;
+        let branch = if cwd.is_empty() {
+            String::new()
+        } else {
+            detect_git_branch(Path::new(cwd))
         };
-        if cur.challenge.trim().is_empty() || cur.challenge_seq <= 0 {
-            return Err(TopicError::InvalidSlot(format!(
-                "slot '{slot_key}' has no pending challenge"
+        let now = unix_now();
+        let mut conn = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !ensure_topic_active_or_create(&tx, &topic, now)? {
+            return Err(TopicError::Closed(topic));
+        }
+        let Some(cur) = load_single_state_slot_tx(&tx, &topic, &slot_key)? else {
+            return Err(TopicError::NotFound(format!("slot {topic}:{slot_key}")));
+        };
+        if !cur.challenged {
+            return Err(TopicError::NotFound(format!(
+                "no pending challenge on {topic}:{slot_key}"
             )));
         }
+        let next_status = if cur.challenge_status.is_empty() {
+            cur.status.as_str()
+        } else {
+            cur.challenge_status.as_str()
+        };
         let seq = next_seq(&tx, &topic)?;
-        record_state_slot_tx(
+        let slot = record_state_slot_tx(
             &tx,
             &StateWrite {
                 topic: &topic,
                 slot_key: &cur.slot_key,
                 kind: &cur.kind,
                 value: &cur.challenge,
-                status: &cur.status,
-                author_session: "cli",
+                status: next_status,
+                author: "cli",
                 harness: "cli",
-                cwd,
+                seq,
+                now,
+                prev_seq: cur.updated_seq,
                 authority: StateAuthority::Human.as_str(),
                 reason: &cur.challenge_reason,
-                seq,
-                prev_value: &cur.value,
-                prev_seq: cur.updated_seq,
+            },
+        )?;
+        touch_session_tx(
+            &tx,
+            &SessionTouch {
+                session_id: "cli",
+                topic: &topic,
+                harness: "cli",
+                cwd,
+                branch: &branch,
+                activity: &format!("accepted challenge on {}", cur.slot_key),
                 now,
             },
         )?;
         tx.commit()?;
-        Ok(StateSlot {
-            topic,
-            slot_key: cur.slot_key,
-            kind: cur.kind,
-            value: cur.challenge,
-            status: cur.status,
-            author: "cli".to_string(),
-            updated_seq: seq,
-            updated_at: now,
-            prev_seq: cur.updated_seq,
-            authority: StateAuthority::Human.as_str().to_string(),
-            reason: cur.challenge_reason,
-            challenge: String::new(),
-            challenge_author: String::new(),
-            challenge_reason: String::new(),
-            challenge_seq: 0,
-            challenged: false,
-        })
+        Ok(slot)
     }
 
     /// Clear a pending agent challenge on a human-authority slot while keeping the human truth.
@@ -1091,28 +1048,26 @@ impl TopicStore {
         slot_key_raw: &str,
     ) -> Result<StateSlot, TopicError> {
         let topic = normalize_topic(topic_raw)?;
-        let slot_key = slot_key_raw.trim().to_ascii_lowercase();
-        let now = unix_now();
-        let mut guard = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
-        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (_, slot_key) = parse_slot_id(slot_key_raw)?;
+        let mut conn = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(mut cur) = load_single_state_slot_tx(&tx, &topic, &slot_key)? else {
-            return Err(TopicError::InvalidSlot(format!(
-                "slot '{slot_key}' not found on topic '{topic}'"
-            )));
+            return Err(TopicError::NotFound(format!("slot {topic}:{slot_key}")));
         };
-        if cur.challenge.trim().is_empty() || cur.challenge_seq <= 0 {
-            return Err(TopicError::InvalidSlot(format!(
-                "slot '{slot_key}' has no pending challenge"
+        if !cur.challenged {
+            return Err(TopicError::NotFound(format!(
+                "no pending challenge on {topic}:{slot_key}"
             )));
         }
         tx.execute(
             "UPDATE topic_state
-             SET challenge = '', challenge_author = '', challenge_reason = '', challenge_seq = 0, updated_at = ?1
-             WHERE topic = ?2 AND slot_key = ?3",
-            params![now, topic, cur.slot_key],
+             SET challenge = '', challenge_status = '', challenge_author = '', challenge_reason = '', challenge_seq = 0
+             WHERE topic = ?1 AND slot_key = ?2",
+            params![topic, slot_key],
         )?;
         tx.commit()?;
         cur.challenge.clear();
+        cur.challenge_status.clear();
         cur.challenge_author.clear();
         cur.challenge_reason.clear();
         cur.challenge_seq = 0;
@@ -1120,176 +1075,298 @@ impl TopicStore {
         Ok(cur)
     }
 
-    /// List active slots that currently have a pending agent challenge awaiting human review.
+    /// List slots that currently have a pending agent challenge awaiting human review.
     pub fn list_pending_challenges(
         &self,
         topic_raw: Option<&str>,
     ) -> Result<Vec<StateSlot>, TopicError> {
-        let topic = match topic_raw {
-            Some(t) => Some(normalize_topic(t)?),
-            None => None,
-        };
-        let guard = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
-        let mut stmt = guard.prepare(
-            "SELECT topic, slot_key, kind, value, status, author, updated_seq, updated_at, prev_seq,
-                    authority, reason, challenge, challenge_author, challenge_reason, challenge_seq
+        let topic_filter = topic_raw.map(normalize_topic).transpose()?;
+        let conn = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT topic, slot_key, kind, value, status, author, updated_seq, updated_at, prev_seq, authority, reason, challenge, challenge_status, challenge_author, challenge_reason, challenge_seq
              FROM topic_state
-             WHERE status = 'active'
-               AND challenge != ''
-               AND challenge_seq > 0
-               AND (?1 IS NULL OR topic = ?1)
+             WHERE (?1 IS NULL OR topic = ?1) AND challenge_seq > 0
              ORDER BY challenge_seq DESC",
         )?;
-        let rows = stmt.query_map(params![topic], row_to_state_slot)?;
-        let mut out = Vec::new();
-        for item in rows {
-            out.push(item?);
-        }
-        Ok(out)
+        stmt.query_map(params![topic_filter], row_to_state_slot)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(TopicError::from)
     }
+}
+
+struct ValidatedStateRequest {
+    topic: String,
+    kind: &'static str,
+    slot_key: String,
+    status: &'static str,
+    value: String,
+    reason: String,
+}
+
+fn validate_state_request(
+    req: &UpsertStateRequest<'_>,
+) -> Result<ValidatedStateRequest, TopicError> {
+    let topic = normalize_topic(req.topic)?;
+    if let Some(m) = secrets::scan(req.slot) {
+        return Err(TopicError::SecretBlocked {
+            field: "slot".into(),
+            rule: m.rule,
+            line: m.line,
+        });
+    }
+    let (kind, slot_key) = parse_slot_id(req.slot)?;
+    let status = normalize_slot_status(req.status)?;
+    let value = req.value.trim();
+    if value.is_empty() {
+        return Err(TopicError::InvalidInput("value cannot be empty".into()));
+    }
+    if let Some(m) = secrets::scan(value) {
+        return Err(TopicError::SecretBlocked {
+            field: "value".into(),
+            rule: m.rule,
+            line: m.line,
+        });
+    }
+    let reason_raw = req.reason.unwrap_or("").trim();
+    if !reason_raw.is_empty()
+        && let Some(m) = secrets::scan(reason_raw)
+    {
+        return Err(TopicError::SecretBlocked {
+            field: "reason".into(),
+            rule: m.rule,
+            line: m.line,
+        });
+    }
+    Ok(ValidatedStateRequest {
+        topic,
+        kind,
+        slot_key,
+        status,
+        value: truncate_utf8(value, MAX_STATE_VALUE_BYTES),
+        reason: truncate_utf8(reason_raw, MAX_REASON_BYTES),
+    })
+}
+
+struct PreparedTurnRequest {
+    topic: String,
+    summary: String,
+    full_body: String,
+    clean_files: Vec<FileTouch>,
+    file_paths: Vec<String>,
+    files_json: String,
+    checkout_root: String,
+    branch: String,
+    hashes: HashMap<String, FileHashResult>,
+}
+
+fn prepare_turn_request(
+    req: &PublishTurnRequest<'_>,
+) -> Result<Option<PreparedTurnRequest>, TopicError> {
+    let topic = normalize_topic(req.topic)?;
+    let summary_in = sanitize_turn_text(req.summary, req.explicit, "summary")?;
+    let prompt = sanitize_turn_text(req.prompt, req.explicit, "prompt")?;
+    let body = sanitize_turn_text(req.body, req.explicit, "body")?;
+    let clean_files = sanitize_file_touches(req.files, req.explicit)?;
+
+    let file_paths: Vec<String> = clean_files.iter().map(|f| f.path.clone()).collect();
+    let summary = if !summary_in.is_empty() {
+        truncate_utf8(&summary_in, MAX_TURN_SUMMARY_BYTES)
+    } else if !body.is_empty() {
+        build_turn_summary(&body, &file_paths)
+    } else if !prompt.is_empty() {
+        compact_one_line(&prompt, MAX_PROMPT_SUMMARY_BYTES)
+    } else if !file_paths.is_empty() {
+        format!("Touched {}", file_paths.join(", "))
+    } else {
+        return Ok(None);
+    };
+
+    let full_body = if !prompt.is_empty() || !body.is_empty() {
+        build_full_body(&prompt, &body)
+    } else {
+        summary.clone()
+    };
+
+    let checkout_root = if req.cwd.is_empty() {
+        String::new()
+    } else {
+        detect_checkout_root_string(Path::new(req.cwd))
+    };
+    let branch = if req.cwd.is_empty() {
+        String::new()
+    } else {
+        detect_git_branch(Path::new(req.cwd))
+    };
+
+    let mut hashes = HashMap::new();
+    if !checkout_root.is_empty() {
+        for f in &clean_files {
+            hashes
+                .entry(f.path.clone())
+                .or_insert_with(|| hash_workspace_file(&checkout_root, &f.path));
+        }
+    }
+
+    let files_json = serde_json::to_string(&file_paths).unwrap_or_else(|_| "[]".to_string());
+    Ok(Some(PreparedTurnRequest {
+        topic,
+        summary,
+        full_body,
+        clean_files,
+        file_paths,
+        files_json,
+        checkout_root,
+        branch,
+        hashes,
+    }))
+}
+
+fn sanitize_file_touches(
+    files: &[FileTouch],
+    explicit: bool,
+) -> Result<Vec<FileTouch>, TopicError> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for f in files {
+        let trimmed = f.path.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let clean = if explicit {
+            if let Some(m) = secrets::scan(trimmed) {
+                return Err(TopicError::SecretBlocked {
+                    field: "files".into(),
+                    rule: m.rule,
+                    line: m.line,
+                });
+            }
+            trimmed.to_string()
+        } else if secrets::scan(trimmed).is_some() {
+            "[redacted path]".to_string()
+        } else {
+            trimmed.to_string()
+        };
+        if seen.insert(clean.clone()) {
+            let op = if f.op.eq_ignore_ascii_case("edit") {
+                "edit"
+            } else {
+                "read"
+            };
+            out.push(FileTouch {
+                path: clean,
+                op: op.to_string(),
+            });
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::poll::DeltaPacket;
-    use super::render::render_delta_budgeted;
     use super::*;
     use tempfile::TempDir;
 
     fn seed_proration_topic(store: &TopicStore) -> Result<(), Box<dyn std::error::Error>> {
-        store.publish_turn(&PublishTurnRequest {
-            topic: "feat/proration",
-            session_id: "claude:sess1",
-            harness: "claude",
-            cwd: "/repo",
-            kind: "turn",
-            prompt: "Analyze Notion billing spec for annual downgrade grace period",
-            assistant_text: "Annual plan downgrades keep a 7-day grace window before revoking seats.",
-            files: &[FileTouch {
-                path: "src/billing/proration.rs".into(),
-                op: "read".into(),
-            }],
-            reject_secrets: false,
-        })?;
+        let topic = "billing-a1b2c3";
         store.upsert_state(&UpsertStateRequest {
-            topic: "feat/proration",
-            kind: "rule",
-            key: Some("paid-invoice"),
-            value: "Recalculate paid invoices automatically.",
+            topic,
+            slot: "goal",
+            value: "Implement annual downgrade proration with 7-day grace window.",
             status: "active",
-            author_session: "claude:sess1",
+            author_session: "claude:s1",
             harness: "claude",
             cwd: "/repo",
             authority: StateAuthority::Agent,
             reason: None,
         })?;
         store.upsert_state(&UpsertStateRequest {
-            topic: "feat/proration",
-            kind: "rule",
-            key: Some("paid-invoice"),
-            value: "Never mutate already-paid invoices; emit credit note instead.",
+            topic,
+            slot: "rule:paid-invoice",
+            value: "Never mutate already-settled invoices; emit a credit note.",
             status: "active",
-            author_session: "opencode:sess2",
-            harness: "opencode",
+            author_session: "claude:s1",
+            harness: "claude",
             cwd: "/repo",
             authority: StateAuthority::Agent,
-            reason: Some("Finance compliance forbids mutating settled invoices."),
+            reason: None,
         })?;
-        for i in 1..=4 {
-            store.publish_turn(&PublishTurnRequest {
-                topic: "feat/proration",
-                session_id: "opencode:sess2",
-                harness: "opencode",
-                cwd: "/repo",
-                kind: "turn",
-                prompt: &format!("Check webhook step {i}"),
-                assistant_text: &format!("Verified stripe webhook handler step {i}."),
-                files: &[FileTouch {
-                    path: "src/webhooks/stripe.rs".into(),
-                    op: "edit".into(),
-                }],
-                reject_secrets: false,
-            })?;
-        }
+        store.publish_turn(&PublishTurnRequest {
+            topic,
+            session_id: "claude:s1",
+            harness: "claude",
+            cwd: "/repo",
+            kind: "turn",
+            summary: "",
+            prompt: "Investigate proration rounding edge cases",
+            body: "Checked billing/proration.rs and billing/credits.rs. Proration rounds up to integer cents.",
+            files: &[FileTouch {
+                path: "billing/proration.rs".into(),
+                op: "edit".into(),
+            }],
+            explicit: false,
+            event_id: "",
+        })?;
         Ok(())
     }
 
     #[test]
-    fn late_entrance_receives_compacted_state_hot_files_and_prompt_recalled_history()
+    fn late_entrance_receives_compacted_state_and_recalled_history()
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new()?;
         let store = TopicStore::open(&tmp.path().join("kvar.db"))?;
         seed_proration_topic(&store)?;
         let subs = vec![TopicSubscription {
-            topic: "feat/proration".into(),
-            mode: SubscriptionMode::Rw,
+            topic: "billing-a1b2c3".into(),
+            mode: SubscriptionMode::ReadWrite,
         }];
 
-        let delivery = store.poll_for_prompt(
-            "agy:sess4",
-            "agy",
-            "/repo",
+        let text = store
+            .poll_for_prompt(
+                &subs,
+                "opencode:s2",
+                "opencode",
+                tmp.path().to_str().unwrap_or("/tmp"),
+                "Implement webhook handler for proration credit notes",
+            )?
+            .ok_or("expected bootstrap text")?;
+        assert!(text.contains("TOPIC billing-a1b2c3"));
+        assert!(text.contains("GOAL goal"));
+        assert!(text.contains("Never mutate already-settled invoices"));
+        assert!(text.contains("billing/proration.rs"));
+        assert!(!text.contains("HOT_FILES"));
+
+        let second = store.poll_for_prompt(
             &subs,
-            "Implement annual downgrade grace period handling",
+            "opencode:s2",
+            "opencode",
+            tmp.path().to_str().unwrap_or("/tmp"),
+            "Next step",
         )?;
-        let PollDelivery::Inject { is_bootstrap, text } = delivery else {
-            return Err("expected late-entrance bootstrap packet".into());
-        };
-        assert!(is_bootstrap);
-        assert!(text.contains("Never mutate already-paid invoices"));
-        assert!(!text.contains("Recalculate paid invoices automatically"));
-        assert!(text.contains("src/webhooks/stripe.rs"));
-        assert!(text.contains("RECALLED"));
-        assert!(text.contains("7-day grace window"));
-
-        let fts_recalc = store.search_entries(Some("feat/proration"), "Recalculate", 5)?;
-        assert!(fts_recalc.is_empty());
-        let fts_paid = store.search_entries(Some("feat/proration"), "paid", 5)?;
-        assert!(!fts_paid.is_empty());
-        assert!(fts_paid.iter().all(|h| !h.summary.contains("Recalculate")));
-
-        let idle = store.poll_for_prompt("agy:sess4", "agy", "/repo", &subs, "Run cargo test")?;
-        assert_eq!(idle, PollDelivery::None);
+        assert!(second.is_none());
 
         store.upsert_state(&UpsertStateRequest {
-            topic: "feat/proration",
-            kind: "dead_end",
-            key: Some("middleware-retry"),
-            value: "Do not retry inside HTTP middleware; Stripe times out at 10s.",
+            topic: "billing-a1b2c3",
+            slot: "decision:rounding",
+            value: "Round prorated refunds up to nearest integer cent.",
             status: "active",
-            author_session: "claude:sess1",
-            harness: "claude",
+            author_session: "agy:s3",
+            harness: "agy",
             cwd: "/repo",
             authority: StateAuthority::Agent,
             reason: None,
         })?;
-        let delta = store.poll_for_prompt("agy:sess4", "agy", "/repo", &subs, "Add retry logic")?;
-        let PollDelivery::Inject {
-            is_bootstrap: is_boot_2,
-            text: delta_text,
-        } = delta
-        else {
-            return Err("expected live sibling delta".into());
-        };
-        assert!(!is_boot_2);
-        assert!(delta_text.contains("Do not retry inside HTTP middleware"));
 
-        let self_poll =
-            store.poll_for_prompt("claude:sess1", "claude", "/repo", &subs, "Continue")?;
-        let PollDelivery::Inject {
-            is_bootstrap: self_boot,
-            text: self_text,
-        } = self_poll
-        else {
-            return Err("expected delta for resuming founding session".into());
-        };
-        assert!(!self_boot);
-        assert!(self_text.contains("INVALIDATED"));
-        assert!(self_text.contains("NOW: Never mutate already-paid invoices"));
-        assert!(self_text.contains("WAS: Recalculate paid invoices automatically."));
-        let self_idle =
-            store.poll_for_prompt("claude:sess1", "claude", "/repo", &subs, "Next step")?;
-        assert_eq!(self_idle, PollDelivery::None);
+        let delta = store
+            .poll_for_prompt(
+                &subs,
+                "opencode:s2",
+                "opencode",
+                tmp.path().to_str().unwrap_or("/tmp"),
+                "Check rounding",
+            )?
+            .ok_or("expected delta text")?;
+        assert!(delta.contains("DELTA billing-a1b2c3"));
+        assert!(delta.contains("Round prorated refunds up to nearest integer cent."));
         Ok(())
     }
 
@@ -1299,84 +1376,115 @@ mod tests {
         let tmp = TempDir::new()?;
         let store = TopicStore::open(&tmp.path().join("kvar.db"))?;
 
-        let err = store.upsert_state(&UpsertStateRequest {
-            topic: "sec-test",
-            kind: "note",
-            key: Some("token"),
-            value: "ghp_1234567890abcdefghijklmnop",
+        let blocked = store.upsert_state(&UpsertStateRequest {
+            topic: "app-123456",
+            slot: "rule:auth",
+            value: "Use token ghp_1234567890abcdefghijklmnop",
             status: "active",
             author_session: "cli",
             harness: "cli",
-            cwd: "/",
+            cwd: "/repo",
             authority: StateAuthority::Human,
             reason: None,
         });
-        assert!(matches!(err, Err(TopicError::SecretDetected { .. })));
+        assert!(matches!(blocked, Err(TopicError::SecretBlocked { .. })));
 
-        let saved = store.publish_turn(&PublishTurnRequest {
-            topic: "sec-test",
-            session_id: "claude:1",
-            harness: "claude",
-            cwd: "/",
-            kind: "turn",
-            prompt: "Debug auth",
-            assistant_text: "Found key:\nghp_1234567890abcdefghijklmnop\nUse env var instead.",
-            files: &[],
-            reject_secrets: false,
-        })?;
-        let entry = saved.ok_or("expected saved turn")?;
-        let full = entry.full_body.unwrap_or_default();
-        assert!(!full.contains("ghp_1234567890"));
-        assert!(full.contains("[redacted secret]"));
-        assert!(full.contains("Use env var instead."));
+        let blocked_path = store.publish_turn(&PublishTurnRequest {
+            topic: "app-123456",
+            session_id: "cli",
+            harness: "cli",
+            cwd: "/repo",
+            kind: "note",
+            summary: "note",
+            prompt: "",
+            body: "",
+            files: &[FileTouch {
+                path: "ghp_1234567890abcdefghijklmnop.txt".into(),
+                op: "read".into(),
+            }],
+            explicit: true,
+            event_id: "",
+        });
+        assert!(matches!(
+            blocked_path,
+            Err(TopicError::SecretBlocked { .. })
+        ));
+
+        let entry = store
+            .publish_turn(&PublishTurnRequest {
+                topic: "app-123456",
+                session_id: "claude:s1",
+                harness: "claude",
+                cwd: "/repo",
+                kind: "turn",
+                summary: "",
+                prompt: "Check auth",
+                body: "Found key ghp_1234567890abcdefghijklmnop in logs",
+                files: &[],
+                explicit: false,
+                event_id: "",
+            })?
+            .ok_or("expected redacted entry")?;
+        let full = store.read_entry("app-123456", entry.seq)?;
+        assert!(!full.summary.contains("ghp_1234567890"));
+        assert!(full.body.unwrap_or_default().contains("[redacted secret]"));
         Ok(())
     }
 
     #[test]
-    fn delta_budget_defers_overflow_turns_without_advancing_cursor() {
-        let now = unix_now();
-        let make_turn = |seq: i64, text: &str| TopicEntry {
-            topic: "budget/test".into(),
-            seq,
-            author_session: "opencode:s2".into(),
-            harness: "opencode".into(),
-            kind: "turn".into(),
-            prompt_summary: String::new(),
-            summary: text.into(),
-            files: Vec::new(),
-            full_body: None,
-            created_at: now,
-        };
-        let delta = DeltaPacket {
-            topic: "budget/test".into(),
-            from_seq: 4,
-            to_seq: 10,
-            conflicts: Vec::new(),
-            invalidated: Vec::new(),
-            challenges: Vec::new(),
-            new_state: Vec::new(),
-            active_siblings: Vec::new(),
-            turn_entries: vec![
-                make_turn(
-                    8,
-                    "First turn summary describing a clean fix for module alpha.",
-                ),
-                make_turn(
-                    9,
-                    "Second turn summary describing validation results across tests.",
-                ),
-                make_turn(
-                    10,
-                    "Third turn summary that should defer cleanly instead of truncating.",
-                ),
-            ],
-            omitted_turns: 0,
-        };
-        let (rendered, delivered_seq) = render_delta_budgeted(&delta, 320, now);
-        assert!(rendered.contains("#8 [opencode:s2]"));
-        assert!(rendered.contains("deferred to next prompt"));
-        assert!(!rendered.contains("#10 [opencode:s2]"));
-        assert!(delivered_seq < 10);
-        assert!(rendered.contains(&format!("(#4 -> #{delivered_seq})")));
+    fn lossless_oldest_first_delta_drains_all_entries_without_skipping()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let store = TopicStore::open(&tmp.path().join("kvar.db"))?;
+        let topic = "burst-123456";
+        let subs = vec![TopicSubscription {
+            topic: topic.into(),
+            mode: SubscriptionMode::ReadWrite,
+        }];
+
+        store.upsert_state(&UpsertStateRequest {
+            topic,
+            slot: "goal",
+            value: "Drain all unseen turns without skipping.",
+            status: "active",
+            author_session: "claude:s1",
+            harness: "claude",
+            cwd: "/repo",
+            authority: StateAuthority::Agent,
+            reason: None,
+        })?;
+        let _ = store.poll_for_prompt(&subs, "opencode:s2", "opencode", "/tmp", "start")?;
+
+        for i in 1..=25 {
+            store.publish_turn(&PublishTurnRequest {
+                topic,
+                session_id: "claude:s1",
+                harness: "claude",
+                cwd: "/repo",
+                kind: "turn",
+                summary: &format!("Ordered event #{i} for billing reconciliation verification."),
+                prompt: "",
+                body: "",
+                files: &[],
+                explicit: true,
+                event_id: "",
+            })?;
+        }
+
+        let mut seen = Vec::new();
+        for _ in 0..10 {
+            let Some(delta) =
+                store.poll_for_prompt(&subs, "opencode:s2", "opencode", "/tmp", "next")?
+            else {
+                break;
+            };
+            for i in 1..=25 {
+                if delta.contains(&format!("Ordered event #{i} ")) {
+                    seen.push(i);
+                }
+            }
+        }
+        assert_eq!(seen, (1..=25).collect::<Vec<_>>());
+        Ok(())
     }
 }

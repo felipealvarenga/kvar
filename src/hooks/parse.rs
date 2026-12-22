@@ -72,6 +72,7 @@ pub(super) fn extract_tool_file_touches(
     let mut out = Vec::new();
     for key in [
         "file_path",
+        "notebook_path",
         "Path",
         "path",
         "TargetFile",

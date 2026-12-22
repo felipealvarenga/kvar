@@ -1,42 +1,50 @@
-use std::collections::HashSet;
-use std::fmt::Write as _;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::render::{
-    append_conflicts_section, append_invalidated_section, append_new_state_section,
-    render_bootstrap_markdown, render_delta_budgeted,
+    append_challenges_section, append_conflicts_section, append_drift_section,
+    append_invalidated_section, append_new_state_section, render_bootstrap_markdown,
+    render_delta_budgeted,
 };
 use super::resolve::normalize_topic;
 use super::store::{
-    current_max_seq, hash_workspace_file, load_active_siblings_tx, load_active_state_tx,
-    load_hot_files_tx, load_recent_turns_tx, load_single_state_slot_tx,
-    load_unseen_recent_turns_tx, load_unseen_state_keys_tx, search_entries_tx,
+    FileHashResult, current_max_seq, load_active_siblings_tx, load_active_state_tx,
+    load_recent_turns_tx, load_single_state_slot_tx, load_unseen_entries_tx,
+    load_unseen_state_keys_tx, search_entries_tx,
 };
 use super::{
-    ACTIVE_EDIT_WINDOW_SECS, ACTIVE_SIBLING_WINDOW_SECS, BootstrapPacket, DEFAULT_RECALL_HITS,
-    FileConflict, SessionPresence, StateSlot, SubscriptionMode, TopicEntry, TopicError,
-    TopicSubscription,
+    ACTIVE_EDIT_WINDOW_SECS, BootstrapPacket, DEFAULT_RECALL_HITS, DEFAULT_RECENT_TURNS,
+    FileConflict, MAX_DELTA_ENTRIES, SessionPresence, StateSlot, SubscriptionMode, TopicEntry,
+    TopicError, TopicSubscription,
 };
 
 pub(super) struct PollContext<'a> {
     pub(super) session_id: &'a str,
     pub(super) harness: &'a str,
     pub(super) cwd: &'a str,
+    pub(super) checkout_root: &'a str,
+    pub(super) branch: &'a str,
     pub(super) user_prompt: &'a str,
-    pub(super) delta_budget: usize,
     pub(super) now: i64,
 }
 
-pub(super) enum SingleTopicPoll {
-    None,
-    Bootstrap(String),
-    Delta(String),
+pub(super) struct PromptCommit {
+    pub(super) topic: String,
+    pub(super) last_seen_seq: i64,
+    pub(super) bootstrapped: bool,
+    pub(super) conflict_acks: Vec<(String, i64)>,
 }
 
+pub(super) enum SingleTopicPlan {
+    None(Option<PromptCommit>),
+    Bootstrap(String, PromptCommit),
+    Delta(String, PromptCommit),
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct InvalidatedSlot {
     pub(super) slot_key: String,
-    pub(super) kind: String,
     pub(super) status: String,
     pub(super) author: String,
     pub(super) authority: String,
@@ -47,37 +55,71 @@ pub(super) struct InvalidatedSlot {
     pub(super) was_value: String,
 }
 
+#[derive(Debug, Clone)]
 pub(super) struct ChallengeNotice {
     pub(super) slot_key: String,
     pub(super) human_value: String,
+    pub(super) human_status: String,
     pub(super) proposed_value: String,
+    pub(super) proposed_status: String,
     pub(super) author: String,
     pub(super) reason: String,
     pub(super) seq: i64,
 }
 
-pub(super) struct DeltaPacket {
+#[derive(Debug, Clone)]
+pub(super) struct DriftWarning {
+    pub(super) path: String,
+    pub(super) message: String,
+}
+
+pub(super) struct DriftCommit {
+    pub(super) path: String,
+    pub(super) old_hash: String,
+    pub(super) old_state: String,
+    pub(super) new_hash: String,
+    pub(super) new_state: String,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum DeltaItem {
+    Invalidated(InvalidatedSlot),
+    Challenge(ChallengeNotice),
+    NewState(StateSlot),
+    Turn(TopicEntry),
+}
+
+impl DeltaItem {
+    pub(super) const fn seq(&self) -> i64 {
+        match self {
+            Self::Invalidated(v) => v.new_seq,
+            Self::Challenge(v) => v.seq,
+            Self::NewState(v) => v.updated_seq,
+            Self::Turn(v) => v.seq,
+        }
+    }
+}
+
+pub(super) struct DeltaPlan {
     pub(super) topic: String,
     pub(super) from_seq: i64,
     pub(super) to_seq: i64,
     pub(super) conflicts: Vec<FileConflict>,
-    pub(super) invalidated: Vec<InvalidatedSlot>,
-    pub(super) challenges: Vec<ChallengeNotice>,
-    pub(super) new_state: Vec<StateSlot>,
+    pub(super) items: Vec<DeltaItem>,
+    pub(super) has_more_unfetched: bool,
     pub(super) active_siblings: Vec<SessionPresence>,
-    pub(super) turn_entries: Vec<TopicEntry>,
-    pub(super) omitted_turns: usize,
 }
 
-pub(super) fn poll_single_topic_tx(
-    tx: &Connection,
+pub(super) fn plan_single_topic_tx(
+    conn: &Connection,
     sub: &TopicSubscription,
     ctx: &PollContext<'_>,
-) -> Result<SingleTopicPoll, TopicError> {
+    delta_budget: usize,
+) -> Result<SingleTopicPlan, TopicError> {
     let Ok(topic) = normalize_topic(&sub.topic) else {
-        return Ok(SingleTopicPoll::None);
+        return Ok(SingleTopicPlan::None(None));
     };
-    let topic_status: Option<String> = tx
+    let topic_status: Option<String> = conn
         .query_row(
             "SELECT status FROM topics WHERE name = ?1",
             params![topic],
@@ -85,154 +127,262 @@ pub(super) fn poll_single_topic_tx(
         )
         .optional()?;
     if topic_status.as_deref() != Some("active") {
-        return Ok(SingleTopicPoll::None);
+        return Ok(SingleTopicPlan::None(None));
     }
 
-    let session_row: Option<(i64, i64, i64)> = tx
+    let session_row: Option<(i64, i64)> = conn
         .query_row(
-            "SELECT last_seen_seq, bootstrapped, last_conflict_ts FROM topic_sessions
+            "SELECT last_seen_seq, bootstrapped FROM topic_sessions
              WHERE session_id = ?1 AND topic = ?2",
             params![ctx.session_id, topic],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let (last_seen_seq, bootstrapped, last_conflict_ts) = session_row.unwrap_or((0, 0, 0));
-    let latest_seq = current_max_seq(tx, &topic)?;
+    let (last_seen_seq, bootstrapped) = session_row.unwrap_or((0, 0));
+    let latest_seq = current_max_seq(conn, &topic)?;
 
     if bootstrapped == 0 {
-        return poll_bootstrap_tx(tx, &topic, sub.mode, ctx, latest_seq, last_conflict_ts);
+        return plan_bootstrap_tx(conn, &topic, sub.mode, ctx, latest_seq);
     }
-    poll_delta_tx(tx, &topic, ctx, last_seen_seq, latest_seq, last_conflict_ts)
+    plan_delta_tx(conn, &topic, ctx, last_seen_seq, latest_seq, delta_budget)
 }
 
-fn poll_bootstrap_tx(
-    tx: &Connection,
+fn plan_bootstrap_tx(
+    conn: &Connection,
     topic: &str,
     mode: SubscriptionMode,
     ctx: &PollContext<'_>,
     latest_seq: i64,
-    last_conflict_ts: i64,
-) -> Result<SingleTopicPoll, TopicError> {
-    let packet = build_bootstrap_packet_tx(tx, topic, ctx.session_id, ctx.user_prompt, ctx.now)?;
-    let conflict_ts = max_conflict_ts(&packet.conflicts, last_conflict_ts);
-    tx.execute(
-        "INSERT INTO topic_sessions
-            (session_id, topic, harness, cwd, last_seen_seq, bootstrapped, last_activity, last_active_at, last_conflict_ts)
-         VALUES (?1, ?2, ?3, ?4, ?5, 1, '', ?6, ?7)
-         ON CONFLICT(session_id, topic) DO UPDATE SET
-            harness = excluded.harness,
-            cwd = excluded.cwd,
-            last_seen_seq = MAX(topic_sessions.last_seen_seq, excluded.last_seen_seq),
-            bootstrapped = 1,
-            last_active_at = excluded.last_active_at,
-            last_conflict_ts = MAX(topic_sessions.last_conflict_ts, excluded.last_conflict_ts)",
-        params![
-            ctx.session_id,
-            topic,
-            ctx.harness,
-            ctx.cwd,
-            latest_seq,
-            ctx.now,
-            conflict_ts
-        ],
+) -> Result<SingleTopicPlan, TopicError> {
+    let packet = build_bootstrap_packet_tx(
+        conn,
+        topic,
+        ctx.session_id,
+        ctx.checkout_root,
+        ctx.user_prompt,
+        ctx.now,
     )?;
+    let acks = conflict_acks(&packet.conflicts);
+    let commit = PromptCommit {
+        topic: topic.to_string(),
+        last_seen_seq: latest_seq,
+        bootstrapped: true,
+        conflict_acks: acks,
+    };
     let has_signal = !packet.conflicts.is_empty()
         || !packet.state.is_empty()
-        || !packet.hot_files.is_empty()
         || !packet.active_siblings.is_empty()
         || !packet.recent_entries.is_empty()
         || !packet.recalled_entries.is_empty();
     if has_signal {
-        return Ok(SingleTopicPoll::Bootstrap(render_bootstrap_markdown(
-            &packet, mode, ctx.now,
-        )));
+        let rendered = render_bootstrap_markdown(&packet, mode, ctx.now);
+        return Ok(SingleTopicPlan::Bootstrap(rendered, commit));
     }
-    Ok(SingleTopicPoll::None)
+    Ok(SingleTopicPlan::None(Some(commit)))
 }
 
-fn poll_delta_tx(
-    tx: &Connection,
+fn plan_delta_tx(
+    conn: &Connection,
     topic: &str,
     ctx: &PollContext<'_>,
     last_seen_seq: i64,
     latest_seq: i64,
-    last_conflict_ts: i64,
-) -> Result<SingleTopicPoll, TopicError> {
-    let changed_keys = load_unseen_state_keys_tx(tx, topic, last_seen_seq, ctx.session_id)?;
-    let (total_unseen_turns, recent_unseen_turns) =
-        load_unseen_recent_turns_tx(tx, topic, last_seen_seq, ctx.session_id, 4)?;
-    let all_conflicts = detect_conflicts_tx(tx, topic, ctx.session_id, ctx.now)?;
-    let fresh_conflicts: Vec<FileConflict> = all_conflicts
-        .into_iter()
-        .filter(|c| c.other_updated_at > last_conflict_ts)
-        .collect();
-    let new_conflict_ts = max_conflict_ts(&fresh_conflicts, last_conflict_ts);
+    delta_budget: usize,
+) -> Result<SingleTopicPlan, TopicError> {
+    if delta_budget == 0 {
+        return Ok(SingleTopicPlan::None(None));
+    }
+    let conflicts = detect_conflicts_tx(conn, topic, ctx.session_id, ctx.checkout_root, ctx.now)?;
+    let fetched = load_unseen_entries_tx(
+        conn,
+        topic,
+        last_seen_seq,
+        ctx.session_id,
+        MAX_DELTA_ENTRIES + 1,
+    )?;
+    let has_more_unfetched = fetched.len() > MAX_DELTA_ENTRIES;
+    let window = if has_more_unfetched {
+        &fetched[..MAX_DELTA_ENTRIES]
+    } else {
+        &fetched[..]
+    };
 
-    if changed_keys.is_empty() && recent_unseen_turns.is_empty() && fresh_conflicts.is_empty() {
-        tx.execute(
-            "UPDATE topic_sessions
-             SET last_seen_seq = MAX(last_seen_seq, ?1),
-                 last_active_at = ?2,
-                 last_conflict_ts = MAX(last_conflict_ts, ?3)
-             WHERE session_id = ?4 AND topic = ?5",
-            params![latest_seq, ctx.now, new_conflict_ts, ctx.session_id, topic],
-        )?;
-        return Ok(SingleTopicPoll::None);
+    if window.is_empty() && conflicts.is_empty() {
+        let commit = PromptCommit {
+            topic: topic.to_string(),
+            last_seen_seq: latest_seq,
+            bootstrapped: true,
+            conflict_acks: Vec::new(),
+        };
+        return Ok(SingleTopicPlan::None(Some(commit)));
     }
 
-    let delta = build_delta_packet_tx(
-        tx,
-        &DeltaRequest {
-            topic,
-            from_seq: last_seen_seq,
-            to_seq: latest_seq,
-            self_session: ctx.session_id,
-            changed_keys: &changed_keys,
-            turn_entries: recent_unseen_turns,
-            omitted_turns: total_unseen_turns.saturating_sub(4),
-            conflicts: fresh_conflicts,
-            now: ctx.now,
-        },
-    )?;
-    if delta.conflicts.is_empty()
-        && delta.invalidated.is_empty()
-        && delta.challenges.is_empty()
-        && delta.new_state.is_empty()
-        && delta.turn_entries.is_empty()
+    let items = build_ordered_delta_items_tx(conn, topic, last_seen_seq, window)?;
+    if items.is_empty() && conflicts.is_empty() {
+        let adv = if has_more_unfetched {
+            window.last().map_or(last_seen_seq, |e| e.seq)
+        } else {
+            latest_seq
+        };
+        let commit = PromptCommit {
+            topic: topic.to_string(),
+            last_seen_seq: adv,
+            bootstrapped: true,
+            conflict_acks: Vec::new(),
+        };
+        return Ok(SingleTopicPlan::None(Some(commit)));
+    }
+
+    let active_siblings = load_active_siblings_tx(conn, topic, ctx.session_id, ctx.now)?;
+    let to_seq = if has_more_unfetched {
+        window.last().map_or(last_seen_seq, |e| e.seq)
+    } else {
+        latest_seq
+    };
+    let acks = conflict_acks(&conflicts);
+    let plan = DeltaPlan {
+        topic: topic.to_string(),
+        from_seq: last_seen_seq,
+        to_seq,
+        conflicts,
+        items,
+        has_more_unfetched,
+        active_siblings,
+    };
+    let (rendered, delivered_seq) = render_delta_budgeted(&plan, delta_budget, ctx.now);
+    let commit = PromptCommit {
+        topic: topic.to_string(),
+        last_seen_seq: delivered_seq,
+        bootstrapped: true,
+        conflict_acks: acks,
+    };
+    Ok(SingleTopicPlan::Delta(rendered, commit))
+}
+
+fn build_ordered_delta_items_tx(
+    conn: &Connection,
+    topic: &str,
+    from_seq: i64,
+    window: &[TopicEntry],
+) -> Result<Vec<DeltaItem>, TopicError> {
+    let mut last_idx_by_slot: HashMap<&str, usize> = HashMap::new();
+    for (idx, entry) in window.iter().enumerate() {
+        if (entry.kind == "state" || entry.kind == "challenge") && !entry.slot_key.is_empty() {
+            last_idx_by_slot.insert(entry.slot_key.as_str(), idx);
+        }
+    }
+
+    let mut items = Vec::with_capacity(window.len());
+    for (idx, entry) in window.iter().enumerate() {
+        if entry.kind == "turn" || entry.kind == "note" {
+            items.push(DeltaItem::Turn(entry.clone()));
+            continue;
+        }
+        if entry.slot_key.is_empty() {
+            continue;
+        }
+        if last_idx_by_slot.get(entry.slot_key.as_str()).copied() != Some(idx) {
+            continue;
+        }
+        if let Some(item) = classify_slot_change_tx(conn, topic, &entry.slot_key, from_seq, false)?
+        {
+            items.push(item);
+        }
+    }
+    Ok(items)
+}
+
+fn classify_slot_change_tx(
+    conn: &Connection,
+    topic: &str,
+    slot_key: &str,
+    cursor_seq: i64,
+    high_severity_only: bool,
+) -> Result<Option<DeltaItem>, TopicError> {
+    let Some(slot) = load_single_state_slot_tx(conn, topic, slot_key)? else {
+        return Ok(None);
+    };
+    if high_severity_only && !matches!(slot.kind.as_str(), "rule" | "decision" | "blocked" | "goal")
     {
-        tx.execute(
-            "UPDATE topic_sessions
-             SET last_seen_seq = MAX(last_seen_seq, ?1),
-                 last_active_at = ?2,
-                 last_conflict_ts = MAX(last_conflict_ts, ?3)
-             WHERE session_id = ?4 AND topic = ?5",
-            params![latest_seq, ctx.now, new_conflict_ts, ctx.session_id, topic],
-        )?;
-        return Ok(SingleTopicPoll::None);
+        return Ok(None);
     }
-    let (rendered, delivered_seq) = render_delta_budgeted(&delta, ctx.delta_budget, ctx.now);
-    tx.execute(
-        "UPDATE topic_sessions
-         SET last_seen_seq = MAX(last_seen_seq, ?1),
-             last_active_at = ?2,
-             last_conflict_ts = MAX(last_conflict_ts, ?3)
-         WHERE session_id = ?4 AND topic = ?5",
-        params![
-            delivered_seq,
-            ctx.now,
-            new_conflict_ts,
+    if slot.challenged && slot.challenge_seq > cursor_seq {
+        return Ok(Some(DeltaItem::Challenge(ChallengeNotice {
+            slot_key: slot.slot_key,
+            human_value: slot.value,
+            human_status: slot.status,
+            proposed_value: slot.challenge,
+            proposed_status: slot.challenge_status,
+            author: slot.challenge_author,
+            reason: slot.challenge_reason,
+            seq: slot.challenge_seq,
+        })));
+    }
+    if slot.updated_seq <= cursor_seq {
+        return Ok(None);
+    }
+    if slot.prev_seq > 0 && slot.prev_seq <= cursor_seq {
+        let was_value = lookup_prior_slot_value_tx(conn, topic, slot.prev_seq)?;
+        return Ok(Some(DeltaItem::Invalidated(InvalidatedSlot {
+            slot_key: slot.slot_key,
+            status: slot.status,
+            author: slot.author,
+            authority: slot.authority,
+            reason: slot.reason,
+            new_seq: slot.updated_seq,
+            prev_seq: slot.prev_seq,
+            now_value: slot.value,
+            was_value,
+        })));
+    }
+    Ok(Some(DeltaItem::NewState(slot)))
+}
+
+pub(super) fn commit_prompt_commits_tx(
+    tx: &Connection,
+    ctx: &PollContext<'_>,
+    commits: &[PromptCommit],
+) -> Result<(), TopicError> {
+    for c in commits {
+        let boot = i64::from(c.bootstrapped);
+        tx.execute(
+            "INSERT INTO topic_sessions
+                (session_id, topic, harness, cwd, branch, last_seen_seq, bootstrapped, last_activity, last_active_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '', ?8)
+             ON CONFLICT(session_id, topic) DO UPDATE SET
+                harness = excluded.harness,
+                cwd = CASE WHEN excluded.cwd != '' THEN excluded.cwd ELSE topic_sessions.cwd END,
+                branch = CASE WHEN excluded.branch != '' THEN excluded.branch ELSE topic_sessions.branch END,
+                last_seen_seq = MAX(topic_sessions.last_seen_seq, excluded.last_seen_seq),
+                bootstrapped = MAX(topic_sessions.bootstrapped, excluded.bootstrapped),
+                last_active_at = excluded.last_active_at",
+            params![
+                ctx.session_id,
+                c.topic,
+                ctx.harness,
+                ctx.cwd,
+                ctx.branch,
+                c.last_seen_seq,
+                boot,
+                ctx.now
+            ],
+        )?;
+        upsert_conflict_acks_tx(
+            tx,
             ctx.session_id,
-            topic
-        ],
-    )?;
-    Ok(SingleTopicPoll::Delta(rendered))
+            &c.topic,
+            ctx.checkout_root,
+            &c.conflict_acks,
+        )?;
+    }
+    Ok(())
 }
 
 pub(super) struct PreEditPending {
     pub(super) topic: String,
-    pub(super) new_conflict_ts: i64,
+    pub(super) conflict_acks: Vec<(String, i64)>,
     pub(super) new_pre_edit_seq: i64,
-    pub(super) drifted_updates: Vec<(String, String)>,
+    pub(super) drift_commits: Vec<DriftCommit>,
     pub(super) rendered: String,
 }
 
@@ -240,8 +390,9 @@ pub(super) fn scan_pre_edit_topic(
     conn: &Connection,
     sub: &TopicSubscription,
     session_id: &str,
-    cwd: &str,
+    checkout_root: &str,
     edit_paths: &[String],
+    precomputed_hashes: &HashMap<String, FileHashResult>,
     now: i64,
 ) -> Result<Option<PreEditPending>, TopicError> {
     let Ok(topic) = normalize_topic(&sub.topic) else {
@@ -257,29 +408,51 @@ pub(super) fn scan_pre_edit_topic(
     if active.as_deref() != Some("active") {
         return Ok(None);
     }
-    let session_row: Option<(i64, i64, i64)> = conn
+    let session_row: Option<(i64, i64)> = conn
         .query_row(
-            "SELECT last_seen_seq, last_conflict_ts, last_pre_edit_seq FROM topic_sessions
+            "SELECT last_seen_seq, last_pre_edit_seq FROM topic_sessions
              WHERE session_id = ?1 AND topic = ?2",
             params![session_id, topic],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let (last_seen_seq, last_conflict_ts, last_pre_edit_seq) = session_row.unwrap_or((0, 0, 0));
+    let (last_seen_seq, last_pre_edit_seq) = session_row.unwrap_or((0, 0));
     let warn_cursor = last_seen_seq.max(last_pre_edit_seq);
 
     let conflicts =
-        detect_pre_edit_conflicts_tx(conn, &topic, session_id, edit_paths, last_conflict_ts, now)?;
+        detect_pre_edit_conflicts_tx(conn, &topic, session_id, checkout_root, edit_paths, now)?;
     let conflict_paths: HashSet<&str> = conflicts.iter().map(|c| c.path.as_str()).collect();
-    let drift =
-        detect_pre_edit_drift_readonly(conn, &topic, session_id, cwd, edit_paths, &conflict_paths)?;
+    let (drift_warnings, drift_commits) = detect_pre_edit_drift_readonly(
+        conn,
+        &topic,
+        session_id,
+        checkout_root,
+        edit_paths,
+        &conflict_paths,
+        precomputed_hashes,
+    )?;
+
     let changed_keys = load_unseen_state_keys_tx(conn, &topic, warn_cursor, session_id)?;
-    let (invalidated, high_updates, max_state_seq) =
-        load_pre_edit_state_alerts_tx(conn, &topic, warn_cursor, session_id, &changed_keys)?;
+    let mut invalidated = Vec::new();
+    let mut challenges = Vec::new();
+    let mut high_updates = Vec::new();
+    let mut max_state_seq = warn_cursor;
+    for key in &changed_keys {
+        if let Some(item) = classify_slot_change_tx(conn, &topic, key, warn_cursor, true)? {
+            max_state_seq = max_state_seq.max(item.seq());
+            match item {
+                DeltaItem::Invalidated(inv) => invalidated.push(inv),
+                DeltaItem::Challenge(ch) => challenges.push(ch),
+                DeltaItem::NewState(slot) => high_updates.push(slot),
+                DeltaItem::Turn(_) => {}
+            }
+        }
+    }
 
     if conflicts.is_empty()
-        && drift.paths.is_empty()
+        && drift_warnings.is_empty()
         && invalidated.is_empty()
+        && challenges.is_empty()
         && high_updates.is_empty()
     {
         return Ok(None);
@@ -287,373 +460,317 @@ pub(super) fn scan_pre_edit_topic(
 
     let mut out = format!("PRE-EDIT GUARD ({topic})");
     append_conflicts_section(&mut out, &conflicts, now);
-    if !drift.paths.is_empty() {
-        out.push_str("\nDRIFT\n");
-        for path in &drift.paths {
-            let _ = writeln!(
-                out,
-                "- {path}: file content changed on disk since you last read or edited it. Read {path} before editing."
-            );
-        }
-    }
+    append_drift_section(&mut out, &drift_warnings);
     append_invalidated_section(&mut out, &invalidated);
+    append_challenges_section(&mut out, &challenges);
     append_new_state_section(&mut out, &high_updates);
 
     Ok(Some(PreEditPending {
         topic,
-        new_conflict_ts: max_conflict_ts(&conflicts, last_conflict_ts),
-        new_pre_edit_seq: max_state_seq.max(warn_cursor),
-        drifted_updates: drift.updates,
+        conflict_acks: conflict_acks(&conflicts),
+        new_pre_edit_seq: max_state_seq,
+        drift_commits,
         rendered: out,
     }))
 }
 
+pub(super) struct PreEditSession<'a> {
+    pub(super) session_id: &'a str,
+    pub(super) harness: &'a str,
+    pub(super) cwd: &'a str,
+    pub(super) checkout_root: &'a str,
+    pub(super) branch: &'a str,
+    pub(super) now: i64,
+}
+
 pub(super) fn commit_pre_edit_pending_tx(
     tx: &Connection,
-    pending: &PreEditPending,
-    session_id: &str,
-    harness: &str,
-    cwd: &str,
-    now: i64,
-) -> Result<(), rusqlite::Error> {
-    for (path, current_sha) in &pending.drifted_updates {
+    sess: &PreEditSession<'_>,
+    pending: &[PreEditPending],
+) -> Result<(), TopicError> {
+    for p in pending {
+        for drift in &p.drift_commits {
+            tx.execute(
+                "UPDATE topic_session_files
+                 SET content_hash = ?1, content_state = ?2
+                 WHERE session_id = ?3 AND topic = ?4 AND checkout_root = ?5
+                   AND path = ?6 AND content_hash = ?7 AND content_state = ?8",
+                params![
+                    drift.new_hash,
+                    drift.new_state,
+                    sess.session_id,
+                    p.topic,
+                    sess.checkout_root,
+                    drift.path,
+                    drift.old_hash,
+                    drift.old_state
+                ],
+            )?;
+        }
+        upsert_conflict_acks_tx(
+            tx,
+            sess.session_id,
+            &p.topic,
+            sess.checkout_root,
+            &p.conflict_acks,
+        )?;
         tx.execute(
-            "UPDATE topic_session_files
-             SET content_sha256 = ?1
-             WHERE topic = ?2 AND session_id = ?3 AND path = ?4",
-            params![current_sha, pending.topic, session_id, path],
+            "INSERT INTO topic_sessions
+                (session_id, topic, harness, cwd, branch, last_seen_seq, bootstrapped, last_activity, last_active_at, last_pre_edit_seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, '', ?6, ?7)
+             ON CONFLICT(session_id, topic) DO UPDATE SET
+                last_pre_edit_seq = MAX(topic_sessions.last_pre_edit_seq, excluded.last_pre_edit_seq),
+                last_active_at = excluded.last_active_at",
+            params![
+                sess.session_id,
+                p.topic,
+                sess.harness,
+                sess.cwd,
+                sess.branch,
+                sess.now,
+                p.new_pre_edit_seq
+            ],
         )?;
     }
-    tx.execute(
-        "INSERT INTO topic_sessions
-            (session_id, topic, harness, cwd, last_seen_seq, bootstrapped, last_activity, last_active_at, last_conflict_ts, last_pre_edit_seq)
-         VALUES (?1, ?2, ?3, ?4, 0, 0, '', ?5, ?6, ?7)
-         ON CONFLICT(session_id, topic) DO UPDATE SET
-            last_active_at = excluded.last_active_at,
-            last_conflict_ts = MAX(topic_sessions.last_conflict_ts, excluded.last_conflict_ts),
-            last_pre_edit_seq = MAX(topic_sessions.last_pre_edit_seq, excluded.last_pre_edit_seq)",
-        params![
-            session_id,
-            pending.topic,
-            harness,
-            cwd,
-            now,
-            pending.new_conflict_ts,
-            pending.new_pre_edit_seq
-        ],
-    )?;
     Ok(())
 }
 
-struct DriftScan {
-    paths: Vec<String>,
-    updates: Vec<(String, String)>,
+fn upsert_conflict_acks_tx(
+    tx: &Connection,
+    session_id: &str,
+    topic: &str,
+    checkout_root: &str,
+    acks: &[(String, i64)],
+) -> Result<(), rusqlite::Error> {
+    for (path, ver) in acks {
+        tx.execute(
+            "INSERT INTO topic_conflict_acks
+                (session_id, topic, checkout_root, path, acked_edit_version)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(session_id, topic, checkout_root, path) DO UPDATE SET
+                acked_edit_version = MAX(topic_conflict_acks.acked_edit_version, excluded.acked_edit_version)",
+            params![session_id, topic, checkout_root, path, ver],
+        )?;
+    }
+    Ok(())
+}
+
+fn conflict_acks(conflicts: &[FileConflict]) -> Vec<(String, i64)> {
+    let mut by_path: HashMap<String, i64> = HashMap::new();
+    for c in conflicts {
+        by_path
+            .entry(c.path.clone())
+            .and_modify(|v| *v = (*v).max(c.edit_version))
+            .or_insert(c.edit_version);
+    }
+    by_path.into_iter().collect()
 }
 
 fn detect_pre_edit_drift_readonly(
     conn: &Connection,
     topic: &str,
-    self_session: &str,
-    cwd: &str,
+    session_id: &str,
+    checkout_root: &str,
     edit_paths: &[String],
     skip_paths: &HashSet<&str>,
-) -> Result<DriftScan, rusqlite::Error> {
-    let mut paths = Vec::new();
-    let mut updates = Vec::new();
+    precomputed_hashes: &HashMap<String, FileHashResult>,
+) -> Result<(Vec<DriftWarning>, Vec<DriftCommit>), rusqlite::Error> {
+    let mut warnings = Vec::new();
+    let mut commits = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT content_hash, content_state FROM topic_session_files
+         WHERE session_id = ?1 AND topic = ?2 AND checkout_root = ?3 AND path = ?4",
+    )?;
     for path in edit_paths {
-        let recorded_sha: Option<String> = conn
-            .query_row(
-                "SELECT content_sha256 FROM topic_session_files
-                 WHERE topic = ?1 AND session_id = ?2 AND path = ?3",
-                params![topic, self_session, path],
-                |r| r.get(0),
-            )
+        if skip_paths.contains(path.as_str()) {
+            continue;
+        }
+        let stored: Option<(String, String)> = stmt
+            .query_row(params![session_id, topic, checkout_root, path], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .optional()?;
-        let Some(prev_sha) = recorded_sha.filter(|s| !s.is_empty()) else {
+        let Some((old_hash, old_state)) = stored else {
             continue;
         };
-        let current_sha = hash_workspace_file(cwd, path);
-        if current_sha.is_empty() || current_sha == prev_sha {
+        if old_state != "ok" || old_hash.is_empty() {
             continue;
         }
-        updates.push((path.clone(), current_sha));
-        if !skip_paths.contains(path.as_str()) {
-            paths.push(path.clone());
+        let Some(cur) = precomputed_hashes.get(path) else {
+            continue;
+        };
+        if cur.state == "ok" && !cur.hash.is_empty() && cur.hash != old_hash {
+            warnings.push(DriftWarning {
+                path: path.clone(),
+                message: format!(
+                    "file content changed on disk since you last read or edited it. Read {path} before editing."
+                ),
+            });
+            commits.push(DriftCommit {
+                path: path.clone(),
+                old_hash,
+                old_state,
+                new_hash: cur.hash.clone(),
+                new_state: cur.state.to_string(),
+            });
+        } else if cur.state == "missing" {
+            warnings.push(DriftWarning {
+                path: path.clone(),
+                message: format!(
+                    "file was deleted on disk since you last read or edited it. Verify {path} before writing."
+                ),
+            });
+            commits.push(DriftCommit {
+                path: path.clone(),
+                old_hash,
+                old_state,
+                new_hash: String::new(),
+                new_state: cur.state.to_string(),
+            });
         }
     }
-    Ok(DriftScan { paths, updates })
+    Ok((warnings, commits))
 }
 
 fn detect_pre_edit_conflicts_tx(
     conn: &Connection,
     topic: &str,
-    self_session: &str,
+    session_id: &str,
+    checkout_root: &str,
     edit_paths: &[String],
-    last_conflict_ts: i64,
     now: i64,
 ) -> Result<Vec<FileConflict>, rusqlite::Error> {
-    let edit_cutoff = now - ACTIVE_EDIT_WINDOW_SECS;
-    let mut out = Vec::new();
+    let cutoff = now - ACTIVE_EDIT_WINDOW_SECS;
+    let mut conflicts = Vec::new();
     let mut stmt = conn.prepare(
-        "SELECT path, session_id, updated_at
-         FROM topic_session_files
-         WHERE topic = ?1
-           AND path = ?2
-           AND session_id != ?3
-           AND op = 'edit'
-           AND updated_at >= ?4
-           AND updated_at > ?5
-         ORDER BY updated_at DESC
-         LIMIT 4",
+        "SELECT o.session_id, o.last_edit_at, o.edit_version
+         FROM topic_session_files o
+         LEFT JOIN topic_conflict_acks a
+           ON a.session_id = ?4
+          AND a.topic = o.topic
+          AND a.checkout_root = o.checkout_root
+          AND a.path = o.path
+         WHERE o.topic = ?1
+           AND o.checkout_root = ?2
+           AND o.path = ?3
+           AND o.session_id != ?4
+           AND o.last_edit_at >= ?5
+           AND o.edit_version > COALESCE(a.acked_edit_version, 0)
+         ORDER BY o.edit_version DESC
+         LIMIT 1",
     )?;
     for path in edit_paths {
-        let rows = stmt.query_map(
-            params![topic, path, self_session, edit_cutoff, last_conflict_ts],
-            |r| {
-                Ok(FileConflict {
-                    path: r.get(0)?,
-                    other_session: r.get(1)?,
-                    other_updated_at: r.get(2)?,
-                })
-            },
-        )?;
-        for item in rows {
-            out.push(item?);
+        let hit: Option<(String, i64, i64)> = stmt
+            .query_row(
+                params![topic, checkout_root, path, session_id, cutoff],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((other_session, other_updated_at, edit_version)) = hit {
+            conflicts.push(FileConflict {
+                path: path.clone(),
+                other_session,
+                other_updated_at,
+                edit_version,
+            });
         }
     }
-    Ok(out)
-}
-
-fn load_pre_edit_state_alerts_tx(
-    conn: &Connection,
-    topic: &str,
-    warn_cursor: i64,
-    self_session: &str,
-    changed_keys: &[String],
-) -> Result<(Vec<InvalidatedSlot>, Vec<StateSlot>, i64), rusqlite::Error> {
-    let mut invalidated = Vec::new();
-    let mut updates = Vec::new();
-    let mut max_seq = warn_cursor;
-    for slot_key in changed_keys {
-        let Some(current) = load_single_state_slot_tx(conn, topic, slot_key)? else {
-            continue;
-        };
-        if current.author == self_session {
-            continue;
-        }
-        let high_sev = matches!(
-            current.kind.as_str(),
-            "rule" | "decision" | "blocked" | "dead_end"
-        ) || current.status != "active";
-        if !high_sev || current.updated_seq <= warn_cursor {
-            continue;
-        }
-        max_seq = max_seq.max(current.updated_seq);
-        if let Some((prior_seq, prior_val)) = lookup_prior_slot_value_tx(
-            conn,
-            topic,
-            slot_key,
-            current.updated_seq,
-            warn_cursor,
-            self_session,
-        )? {
-            invalidated.push(InvalidatedSlot {
-                slot_key: current.slot_key,
-                kind: current.kind,
-                status: current.status,
-                author: current.author,
-                authority: current.authority,
-                reason: current.reason,
-                new_seq: current.updated_seq,
-                prev_seq: prior_seq,
-                now_value: current.value,
-                was_value: prior_val,
-            });
-        } else {
-            updates.push(current);
-        }
-    }
-    Ok((invalidated, updates, max_seq))
-}
-
-fn max_conflict_ts(conflicts: &[FileConflict], baseline: i64) -> i64 {
-    conflicts
-        .iter()
-        .map(|c| c.other_updated_at)
-        .fold(baseline, i64::max)
-}
-
-struct DeltaRequest<'a> {
-    topic: &'a str,
-    from_seq: i64,
-    to_seq: i64,
-    self_session: &'a str,
-    changed_keys: &'a [String],
-    turn_entries: Vec<TopicEntry>,
-    omitted_turns: usize,
-    conflicts: Vec<FileConflict>,
-    now: i64,
-}
-
-fn build_delta_packet_tx(
-    conn: &Connection,
-    req: &DeltaRequest<'_>,
-) -> Result<DeltaPacket, rusqlite::Error> {
-    let mut invalidated = Vec::new();
-    let mut challenges = Vec::new();
-    let mut new_state = Vec::new();
-    for slot_key in req.changed_keys {
-        let Some(current) = load_single_state_slot_tx(conn, req.topic, slot_key)? else {
-            continue;
-        };
-        if current.challenge_seq > req.from_seq
-            && current.challenge_seq > current.updated_seq
-            && current.challenge_author != req.self_session
-        {
-            challenges.push(ChallengeNotice {
-                slot_key: current.slot_key.clone(),
-                human_value: current.value.clone(),
-                proposed_value: current.challenge.clone(),
-                author: current.challenge_author.clone(),
-                reason: current.challenge_reason.clone(),
-                seq: current.challenge_seq,
-            });
-            continue;
-        }
-        if current.author == req.self_session || current.updated_seq <= req.from_seq {
-            continue;
-        }
-        let prior = lookup_prior_slot_value_tx(
-            conn,
-            req.topic,
-            slot_key,
-            current.updated_seq,
-            req.from_seq,
-            req.self_session,
-        )?;
-        if let Some((prior_seq, prior_val)) = prior {
-            invalidated.push(InvalidatedSlot {
-                slot_key: current.slot_key,
-                kind: current.kind,
-                status: current.status,
-                author: current.author,
-                authority: current.authority,
-                reason: current.reason,
-                new_seq: current.updated_seq,
-                prev_seq: prior_seq,
-                now_value: current.value,
-                was_value: prior_val,
-            });
-        } else {
-            new_state.push(current);
-        }
-    }
-
-    let active_siblings = load_active_siblings_tx(conn, req.topic, req.self_session, req.now)?;
-    Ok(DeltaPacket {
-        topic: req.topic.to_string(),
-        from_seq: req.from_seq,
-        to_seq: req.to_seq,
-        conflicts: req.conflicts.clone(),
-        invalidated,
-        challenges,
-        new_state,
-        active_siblings,
-        turn_entries: req.turn_entries.clone(),
-        omitted_turns: req.omitted_turns,
-    })
-}
-
-fn lookup_prior_slot_value_tx(
-    conn: &Connection,
-    topic: &str,
-    slot_key: &str,
-    updated_seq: i64,
-    from_seq: i64,
-    self_session: &str,
-) -> Result<Option<(i64, String)>, rusqlite::Error> {
-    conn.query_row(
-        "SELECT seq, full_body FROM topic_entries
-         WHERE topic = ?1 AND kind = 'state' AND prompt_summary = ?2
-           AND summary NOT LIKE '[challenge]%'
-           AND seq < ?3
-           AND (seq <= ?4 OR author_session = ?5)
-         ORDER BY seq DESC
-         LIMIT 1",
-        params![topic, slot_key, updated_seq, from_seq, self_session],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )
-    .optional()
+    Ok(conflicts)
 }
 
 fn detect_conflicts_tx(
     conn: &Connection,
     topic: &str,
-    self_session: &str,
+    session_id: &str,
+    checkout_root: &str,
     now: i64,
 ) -> Result<Vec<FileConflict>, rusqlite::Error> {
-    if self_session.is_empty() {
-        return Ok(Vec::new());
-    }
-    let self_cutoff = now - ACTIVE_SIBLING_WINDOW_SECS;
-    let edit_cutoff = now - ACTIVE_EDIT_WINDOW_SECS;
+    let cutoff = now - ACTIVE_EDIT_WINDOW_SECS;
     let mut stmt = conn.prepare(
-        "SELECT o.path, o.session_id, o.updated_at
-         FROM topic_session_files s
-         JOIN topic_session_files o
-           ON o.topic = s.topic AND o.path = s.path
-         WHERE s.topic = ?1
-           AND s.session_id = ?2
-           AND s.updated_at >= ?3
-           AND o.session_id != ?2
-           AND o.op = 'edit'
-           AND o.updated_at >= ?4
-         ORDER BY o.updated_at DESC
-         LIMIT 8",
+        "SELECT me.path, other.session_id, other.last_edit_at, other.edit_version
+         FROM topic_session_files me
+         JOIN topic_session_files other
+           ON other.topic = me.topic
+          AND other.checkout_root = me.checkout_root
+          AND other.path = me.path
+          AND other.session_id != me.session_id
+          AND other.last_edit_at >= ?4
+         LEFT JOIN topic_conflict_acks a
+           ON a.session_id = me.session_id
+          AND a.topic = me.topic
+          AND a.checkout_root = me.checkout_root
+          AND a.path = me.path
+         WHERE me.topic = ?1
+           AND me.session_id = ?2
+           AND me.checkout_root = ?3
+           AND MAX(me.last_read_at, me.last_edit_at) >= ?4
+           AND other.edit_version > COALESCE(a.acked_edit_version, 0)
+           AND other.edit_version > me.edit_version
+         ORDER BY other.edit_version DESC
+         LIMIT 6",
     )?;
-    let rows = stmt.query_map(
-        params![topic, self_session, self_cutoff, edit_cutoff],
-        |r| {
-            Ok(FileConflict {
-                path: r.get(0)?,
-                other_session: r.get(1)?,
-                other_updated_at: r.get(2)?,
-            })
-        },
-    )?;
+    let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for item in rows {
-        out.push(item?);
+    let rows = stmt.query_map(params![topic, session_id, checkout_root, cutoff], |r| {
+        Ok(FileConflict {
+            path: r.get(0)?,
+            other_session: r.get(1)?,
+            other_updated_at: r.get(2)?,
+            edit_version: r.get(3)?,
+        })
+    })?;
+    for row in rows {
+        let c = row?;
+        if seen.insert(c.path.clone()) {
+            out.push(c);
+        }
     }
     Ok(out)
+}
+
+fn lookup_prior_slot_value_tx(
+    conn: &Connection,
+    topic: &str,
+    prev_seq: i64,
+) -> Result<String, rusqlite::Error> {
+    let body: Option<String> = conn
+        .query_row(
+            "SELECT body FROM topic_entries WHERE topic = ?1 AND seq = ?2",
+            params![topic, prev_seq],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(body
+        .and_then(|b| b.lines().next().map(ToString::to_string))
+        .unwrap_or_default())
 }
 
 pub(super) fn build_bootstrap_packet_tx(
     conn: &Connection,
     topic: &str,
-    exclude_session: &str,
+    self_session: &str,
+    checkout_root: &str,
     user_prompt: &str,
     now: i64,
 ) -> Result<BootstrapPacket, TopicError> {
     let latest_seq = current_max_seq(conn, topic)?;
-    let conflicts = detect_conflicts_tx(conn, topic, exclude_session, now)?;
+    let conflicts = if self_session.is_empty() || checkout_root.is_empty() {
+        Vec::new()
+    } else {
+        detect_conflicts_tx(conn, topic, self_session, checkout_root, now)?
+    };
     let state = load_active_state_tx(conn, topic)?;
-    let hot_files = load_hot_files_tx(conn, topic)?;
-    let active_siblings = load_active_siblings_tx(conn, topic, exclude_session, now)?;
-    let recent_entries = load_recent_turns_tx(conn, topic, exclude_session)?;
-
-    let exclude_seqs: HashSet<i64> = recent_entries.iter().map(|e| e.seq).collect();
+    let active_siblings = load_active_siblings_tx(conn, topic, self_session, now)?;
+    let recent_entries = load_recent_turns_tx(conn, topic, DEFAULT_RECENT_TURNS)?;
+    let recent_seqs: HashSet<i64> = recent_entries.iter().map(|e| e.seq).collect();
     let recalled_entries = if user_prompt.trim().is_empty() {
         Vec::new()
     } else {
-        search_entries_tx(
-            conn,
-            Some(topic),
-            user_prompt,
-            &exclude_seqs,
-            true,
-            DEFAULT_RECALL_HITS,
-        )?
+        search_entries_tx(conn, Some(topic), user_prompt, DEFAULT_RECALL_HITS + 3)?
+            .into_iter()
+            .filter(|h| !recent_seqs.contains(&h.seq))
+            .take(DEFAULT_RECALL_HITS)
+            .collect()
     };
 
     Ok(BootstrapPacket {
@@ -661,7 +778,6 @@ pub(super) fn build_bootstrap_packet_tx(
         latest_seq,
         conflicts,
         state,
-        hot_files,
         active_siblings,
         recent_entries,
         recalled_entries,

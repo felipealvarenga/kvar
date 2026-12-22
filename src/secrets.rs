@@ -27,7 +27,6 @@ const KNOWN_PREFIXES: &[(&str, &str, usize)] = &[
     ("pypi-", "pypi-api-token", 24),
     ("hf_", "huggingface-token", 24),
     ("SG.", "sendgrid-api-key", 24),
-    ("brd_", "braind-bearer-token", 24),
 ];
 
 const DB_URL_SCHEMES: &[&str] = &[
@@ -155,16 +154,21 @@ fn is_boundary_before(bytes: &[u8], start: usize) -> bool {
     start == 0 || !is_token_char(bytes[start - 1])
 }
 
-fn is_placeholder(val: &str) -> bool {
+fn is_strict_placeholder(val: &str) -> bool {
     let lower = val.to_ascii_lowercase();
     if lower.starts_with('<') || lower.starts_with('$') || lower.starts_with("${") {
         return true;
     }
-    if PLACEHOLDERS.iter().any(|p| lower.contains(p)) {
-        return true;
-    }
     let bytes = val.as_bytes();
     bytes.len() >= 8 && bytes.iter().all(|&b| b == bytes[0])
+}
+
+fn is_placeholder(val: &str) -> bool {
+    if is_strict_placeholder(val) {
+        return true;
+    }
+    let lower = val.to_ascii_lowercase();
+    PLACEHOLDERS.iter().any(|p| lower.contains(p))
 }
 
 fn has_prefixed_token(line: &str, prefix: &str, min_tail: usize) -> bool {
@@ -182,8 +186,8 @@ fn has_prefixed_token(line: &str, prefix: &str, min_tail: usize) -> bool {
             .take_while(|&&b| is_token_char(b))
             .count();
         if tail_len >= min_tail {
-            let candidate = &line[start..tail_start + tail_len];
-            if !is_placeholder(candidate) {
+            let tail = &line[tail_start..tail_start + tail_len];
+            if !is_strict_placeholder(tail) {
                 return true;
             }
         }
@@ -206,10 +210,8 @@ fn contains_legacy_openai_key(line: &str) -> bool {
             .take_while(|&&b| b.is_ascii_alphanumeric())
             .count();
         if len >= 40 {
-            let candidate = &line[start..start + 3 + len];
-            if !is_placeholder(candidate)
-                && has_mixed_secret_chars(&line[start + 3..start + 3 + len])
-            {
+            let tail_str = &line[start + 3..start + 3 + len];
+            if !is_strict_placeholder(tail_str) && has_mixed_secret_chars(tail_str) {
                 return true;
             }
         }
@@ -266,7 +268,7 @@ fn contains_aws_key(line: &str) -> bool {
                     .iter()
                     .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
                 && (end == bytes.len() || !is_token_char(bytes[end]))
-                && !is_placeholder(&line[start..end])
+                && !is_strict_placeholder(&line[start + 4..end])
             {
                 return true;
             }
@@ -296,7 +298,7 @@ fn contains_jwt(line: &str) -> bool {
             && p.starts_with("eyJ")
             && p.len() >= 16
             && s.len() >= 16
-            && !is_placeholder(token)
+            && !is_strict_placeholder(s)
         {
             return true;
         }
@@ -329,26 +331,61 @@ fn contains_bearer_token(line: &str) -> bool {
 }
 
 fn contains_env_secret(line: &str) -> bool {
-    let trimmed = line.trim();
-    if trimmed.starts_with('#') || trimmed.starts_with("//") {
-        return false;
+    let bytes = line.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b != b'=' && b != b':' {
+            continue;
+        }
+        let Some(key) = extract_key_before(line, idx) else {
+            continue;
+        };
+        let upper_key = key.to_ascii_uppercase();
+        if !ENV_SECRET_KEYS
+            .iter()
+            .any(|suffix| upper_key.ends_with(suffix))
+        {
+            continue;
+        }
+        let Some(val) = extract_secret_value_after(&line[idx + 1..]) else {
+            continue;
+        };
+        if val.len() >= 16 && !is_placeholder(val) && has_mixed_secret_chars(val) {
+            return true;
+        }
     }
-    let Some((lhs, rhs)) = trimmed.split_once('=') else {
-        return false;
-    };
-    let key = lhs.trim().trim_start_matches("export ").trim();
-    if key.is_empty() || key.contains(' ') {
-        return false;
+    false
+}
+
+fn extract_key_before(line: &str, sep_idx: usize) -> Option<&str> {
+    let prefix = line[..sep_idx].trim_end();
+    let trimmed = prefix.trim_end_matches(['"', '\'']);
+    if trimmed.is_empty() {
+        return None;
     }
-    let upper_key = key.to_ascii_uppercase();
-    if !ENV_SECRET_KEYS
-        .iter()
-        .any(|suffix| upper_key.ends_with(suffix))
-    {
-        return false;
+    let start = trimmed
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .map_or(0, |p| p + 1);
+    let key = &trimmed[start..];
+    if key.is_empty() { None } else { Some(key) }
+}
+
+fn extract_secret_value_after(raw: &str) -> Option<&str> {
+    let rest = raw.trim_start();
+    if let Some(quoted) = rest.strip_prefix('"') {
+        let end = quoted.find('"')?;
+        let val = quoted[..end].trim();
+        return (!val.is_empty() && !val.contains(' ')).then_some(val);
     }
-    let val = rhs.trim().trim_matches('"').trim_matches('\'').trim();
-    val.len() >= 16 && !val.contains(' ') && !is_placeholder(val) && has_mixed_secret_chars(val)
+    if let Some(quoted) = rest.strip_prefix('\'') {
+        let end = quoted.find('\'')?;
+        let val = quoted[..end].trim();
+        return (!val.is_empty() && !val.contains(' ')).then_some(val);
+    }
+    let end = rest
+        .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '}' | '`'))
+        .unwrap_or(rest.len());
+    let val = &rest[..end];
+    if val.is_empty() { None } else { Some(val) }
 }
 
 fn has_mixed_secret_chars(val: &str) -> bool {
@@ -390,9 +427,9 @@ Discuss `sk_live_` prefix rules without an actual key.
             })
         );
         assert_eq!(
-            scan("token: brd_A1b2C3d4E5f6G7h8I9j0K1l2M3n4"),
+            scan("token: ghp_sample1234567890abcdef1234"),
             Some(SecretMatch {
-                rule: "braind-bearer-token",
+                rule: "github-personal-access-token",
                 line: 1
             })
         );
@@ -418,7 +455,14 @@ Discuss `sk_live_` prefix rules without an actual key.
             })
         );
         assert_eq!(
-            scan("OPENAI_API_KEY=Abc123Def456Ghi789Jkl012"),
+            scan("Run with OPENAI_API_KEY=Abc123Def456Ghi789Jkl012 in shell"),
+            Some(SecretMatch {
+                rule: "credential-assignment",
+                line: 1
+            })
+        );
+        assert_eq!(
+            scan(r#"{"api_key": "Abc123Def456Ghi789Jkl012"}"#),
             Some(SecretMatch {
                 rule: "credential-assignment",
                 line: 1

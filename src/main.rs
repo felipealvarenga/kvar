@@ -1,4 +1,3 @@
-use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,8 +7,8 @@ use std::time::Duration;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use kvar::hooks::{
-    ConnectOptions, Harness, HookEvent, InstallScope, connect_harnesses, diagnose_harnesses,
-    disconnect_harnesses, handle_hook_event,
+    ConnectOptions, Harness, HookEvent, InstallScope, connect_harnesses,
+    default_fail_open_response, diagnose_harnesses, disconnect_harnesses, handle_hook_event,
 };
 use kvar::mcp::serve_stdio;
 use kvar::topics::{
@@ -37,12 +36,11 @@ struct Cli {
 enum Command {
     /// Connect local coding harnesses (installs lifecycle hooks and stdio MCP in one command).
     Connect {
-        /// Target harness (all, claude, opencode, agy, codex).
-        #[arg(default_value = "all")]
-        target: CliHookTarget,
+        /// Target harness (all, claude, opencode, agy, codex). Default connects detected harnesses.
+        target: Option<CliTarget>,
         /// Install globally (~/) or inside a project directory.
         #[arg(long, default_value = "global")]
-        scope: CliInstallScope,
+        scope: CliScope,
         /// Project directory when `--scope project` is used (defaults to current directory).
         #[arg(long)]
         dir: Option<PathBuf>,
@@ -64,10 +62,10 @@ enum Command {
     Disconnect {
         /// Target harness (all, claude, opencode, agy, codex).
         #[arg(default_value = "all")]
-        target: CliHookTarget,
+        target: CliTarget,
         /// Uninstall from global (~/) or project directory configs.
         #[arg(long, default_value = "global")]
-        scope: CliInstallScope,
+        scope: CliScope,
         /// Project directory when `--scope project` is used.
         #[arg(long)]
         dir: Option<PathBuf>,
@@ -82,19 +80,20 @@ enum Command {
         dry_run: bool,
     },
 
-    /// Check harness wiring, current directory topic resolution, active sessions, and pending challenges.
+    /// Check harness wiring, resolved topics, bindings, and pending challenges.
     Doctor {
         /// Inspect global (~/) or project configs.
         #[arg(long, default_value = "global")]
-        scope: CliInstallScope,
+        scope: CliScope,
         /// Directory to inspect (defaults to current directory).
         #[arg(long)]
         dir: Option<PathBuf>,
     },
 
-    /// Show live compacted context (state, challenges, active siblings, hot files, recent turns).
+    /// Show live compacted context (state, challenges, active siblings, recent turns).
     Status {
-        /// Topic name (defaults to the first resolved topic for current directory).
+        /// Topic name (defaults to current directory repo topic).
+        #[arg(long, short = 't')]
         topic: Option<String>,
         /// Continuously refresh every second when topic output changes.
         #[arg(long, short = 'w', default_value_t = false)]
@@ -104,59 +103,18 @@ enum Command {
         json: bool,
     },
 
-    /// Set a human-authority business or technical rule (agents can challenge, only humans replace).
-    Rule {
-        /// Short stable key (e.g. "paid-invoice").
-        key: String,
-        /// Concise active-voice rule statement.
-        value: String,
-        /// Topic name (defaults to current directory topic).
-        #[arg(long, short = 't')]
-        topic: Option<String>,
-        /// Short reason or evidence.
-        #[arg(long, short = 'r')]
-        reason: Option<String>,
-    },
-
-    /// Set a human-authority decision (agents can challenge, only humans replace).
-    Decision {
-        /// Short stable key (e.g. "cursor-commit").
-        key: String,
-        /// Concise active-voice decision statement.
-        value: String,
-        /// Topic name (defaults to current directory topic).
-        #[arg(long, short = 't')]
-        topic: Option<String>,
-        /// Short reason or evidence.
-        #[arg(long, short = 'r')]
-        reason: Option<String>,
-    },
-
-    /// Set the current human-authority goal for the topic.
-    Goal {
-        /// Concise goal statement.
-        value: String,
-        /// Topic name (defaults to current directory topic).
-        #[arg(long, short = 't')]
-        topic: Option<String>,
-    },
-
-    /// Upsert any state slot (`goal`, `rule`, `decision`, `dead_end`, `blocked`, `question`, `note`).
+    /// Set a human-authority state slot (`goal`, `rule:<key>`, `decision:<key>`, `dead_end:<key>`, `blocked:<key>`).
     Set {
-        kind: String,
+        /// Slot id (e.g. `goal`, `rule:paid-invoice`, `decision:rounding`).
+        slot: String,
+        /// Concise active-voice statement.
         value: String,
-        /// Stable key within kind (required unless kind is `goal`).
-        #[arg(long, short = 'k')]
-        key: Option<String>,
-        /// Topic name (defaults to current directory topic).
+        /// Topic name (defaults to current directory repo topic).
         #[arg(long, short = 't')]
         topic: Option<String>,
-        /// Lifecycle status: active, resolved, or superseded.
+        /// Lifecycle status: `active` or `resolved`.
         #[arg(long, default_value = "active")]
         status: String,
-        /// Authority level: human (default for CLI) or agent.
-        #[arg(long, default_value = "human")]
-        authority: String,
         /// Short reason or evidence.
         #[arg(long, short = 'r')]
         reason: Option<String>,
@@ -164,18 +122,18 @@ enum Command {
 
     /// Accept a pending agent challenge on a human slot, promoting it to human truth.
     Accept {
-        /// Full slot key (e.g. "rule:currency" or "decision:rounding").
-        slot_key: String,
-        /// Topic name (defaults to current directory topic).
+        /// Slot id (e.g. `rule:currency` or `goal`).
+        slot: String,
+        /// Topic name (defaults to current directory repo topic).
         #[arg(long, short = 't')]
         topic: Option<String>,
     },
 
     /// Dismiss a pending agent challenge on a human slot while keeping the current human truth.
     Dismiss {
-        /// Full slot key (e.g. "rule:currency").
-        slot_key: String,
-        /// Topic name (defaults to current directory topic).
+        /// Slot id (e.g. `rule:currency` or `goal`).
+        slot: String,
+        /// Topic name (defaults to current directory repo topic).
         #[arg(long, short = 't')]
         topic: Option<String>,
     },
@@ -187,7 +145,7 @@ enum Command {
         body: Option<String>,
         #[arg(long = "file")]
         files: Vec<String>,
-        /// Topic name (defaults to current directory topic).
+        /// Topic name (defaults to current directory repo topic).
         #[arg(long, short = 't')]
         topic: Option<String>,
     },
@@ -200,9 +158,10 @@ enum Command {
         json: bool,
     },
 
-    /// Read a full unabridged entry by sequence number, or tail entries after `--since`.
+    /// Read a full entry body by sequence number, or tail entries after `--since`.
     Read {
         seq: Option<i64>,
+        /// Topic name (defaults to current directory repo topic).
         #[arg(long, short = 't')]
         topic: Option<String>,
         #[arg(long, default_value_t = 0)]
@@ -216,6 +175,7 @@ enum Command {
     /// Search topic history using SQLite FTS5.
     Search {
         query: String,
+        /// Optional topic filter; omit to search across all topics.
         #[arg(long, short = 't')]
         topic: Option<String>,
         #[arg(long, default_value_t = 10)]
@@ -224,7 +184,7 @@ enum Command {
         json: bool,
     },
 
-    /// Bind a directory to one or more shared topics (supports `:ro` suffix for listen-only).
+    /// Bind a directory to one or more explicit topics (supports `:ro` suffix for read-only).
     Bind {
         #[arg(required = true)]
         topics: Vec<String>,
@@ -241,30 +201,14 @@ enum Command {
         dir: Option<PathBuf>,
     },
 
-    /// List explicit directory bindings and resolved topics for current directory.
-    Bindings {
-        #[arg(long)]
-        dir: Option<PathBuf>,
-    },
-
-    /// Close a finished topic so it stops injecting into new sessions.
-    Close { topic: Option<String> },
-
-    /// Reopen a closed topic.
-    Reopen { topic: Option<String> },
-
-    /// Export compacted topic state to Markdown (stdout or `--out file.md`) for archiving into a wiki.
-    Export {
+    /// Permanently delete a topic and all its stored turns, state, and bindings.
+    Purge {
+        /// Topic name (defaults to current directory repo topic).
+        #[arg(long, short = 't')]
         topic: Option<String>,
-        /// Write Markdown to a file instead of stdout.
-        #[arg(long, short = 'o')]
-        out: Option<PathBuf>,
-        /// Also close the topic after exporting it.
-        #[arg(long, default_value_t = false)]
-        close: bool,
     },
 
-    /// Run the universal stdio MCP server (for Claude Code, `OpenCode`, Antigravity, Codex, Hermes, `OpenClaw`, Cursor).
+    /// Run the universal stdio MCP server (for any MCP client).
     Mcp {
         /// Expose only read/sync/search tools and block all writes.
         #[arg(long, env = "KVAR_READ_ONLY", default_value_t = false)]
@@ -273,33 +217,11 @@ enum Command {
 
     /// Process a single lifecycle hook event from stdin (invoked automatically by connected harnesses).
     #[command(hide = true)]
-    Hook {
-        harness: CliHarness,
-        event: CliHookEvent,
-    },
+    Hook { harness: String, event: String },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-enum CliHarness {
-    Agy,
-    Claude,
-    Codex,
-    Opencode,
-}
-
-impl From<CliHarness> for Harness {
-    fn from(value: CliHarness) -> Self {
-        match value {
-            CliHarness::Agy => Self::Agy,
-            CliHarness::Claude => Self::Claude,
-            CliHarness::Codex => Self::Codex,
-            CliHarness::Opencode => Self::Opencode,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum CliHookTarget {
+enum CliTarget {
     All,
     Agy,
     Claude,
@@ -307,7 +229,7 @@ enum CliHookTarget {
     Opencode,
 }
 
-impl CliHookTarget {
+impl CliTarget {
     fn expand(self) -> Vec<Harness> {
         match self {
             Self::All => Harness::all().to_vec(),
@@ -320,65 +242,44 @@ impl CliHookTarget {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-enum CliHookEvent {
-    SessionStart,
-    UserPrompt,
-    PreInvocation,
-    PreTool,
-    PostTool,
-    Stop,
-}
-
-impl From<CliHookEvent> for HookEvent {
-    fn from(value: CliHookEvent) -> Self {
-        match value {
-            CliHookEvent::SessionStart => Self::SessionStart,
-            CliHookEvent::UserPrompt => Self::UserPrompt,
-            CliHookEvent::PreInvocation => Self::PreInvocation,
-            CliHookEvent::PreTool => Self::PreTool,
-            CliHookEvent::PostTool => Self::PostTool,
-            CliHookEvent::Stop => Self::Stop,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum CliInstallScope {
+enum CliScope {
     Global,
     Project,
 }
 
-impl From<CliInstallScope> for InstallScope {
-    fn from(value: CliInstallScope) -> Self {
+impl From<CliScope> for InstallScope {
+    fn from(value: CliScope) -> Self {
         match value {
-            CliInstallScope::Global => Self::Global,
-            CliInstallScope::Project => Self::Project,
+            CliScope::Global => Self::Global,
+            CliScope::Project => Self::Project,
         }
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let cli = Cli::parse();
-    if let Err(err) = run(cli).await {
+    if let Err(err) = run(cli) {
         eprintln!("kvar: {err}");
         std::process::exit(1);
     }
 }
 
-async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let state_dir = cli.state.unwrap_or_else(default_state_dir);
     let db_path = state_dir.join("kvar.db");
 
     match cli.command {
         Command::Hook { harness, event } => {
-            handle_hook_cmd(&db_path, harness.into(), event.into());
+            handle_hook_cmd(&db_path, &harness, &event);
             Ok(())
         }
         Command::Mcp { read_only } => {
             let store = Arc::new(TopicStore::open(&db_path)?);
-            serve_stdio(store, read_only).await?;
-            Ok(())
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?;
+            rt.block_on(serve_stdio(store, read_only))
         }
         Command::Connect {
             target,
@@ -388,17 +289,22 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             hooks_only,
             mcp_only,
             dry_run,
-        } => cmd_connect(
-            &target.expand(),
-            scope.into(),
-            dir.as_deref(),
-            bin,
-            ConnectOptions {
-                hooks: !mcp_only,
-                mcp: !hooks_only,
-                dry_run,
-            },
-        ),
+        } => {
+            let explicit_targets = target.is_some();
+            let harnesses = target.unwrap_or(CliTarget::All).expand();
+            cmd_connect(
+                &harnesses,
+                scope.into(),
+                dir.as_deref(),
+                bin,
+                ConnectOptions {
+                    hooks: !mcp_only,
+                    mcp: !hooks_only,
+                    dry_run,
+                    explicit_targets,
+                },
+            )
+        }
         Command::Disconnect {
             target,
             scope,
@@ -414,6 +320,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 hooks: !mcp_only,
                 mcp: !hooks_only,
                 dry_run,
+                explicit_targets: true,
             },
         ),
         Command::Doctor { scope, dir } => cmd_doctor(&db_path, scope.into(), dir.as_deref()),
@@ -425,49 +332,15 @@ fn run_topic_cmd(db_path: &Path, command: Command) -> Result<(), Box<dyn std::er
     let store = TopicStore::open(db_path)?;
     match command {
         Command::Status { topic, watch, json } => cmd_status(&store, topic, watch, json),
-        Command::Rule {
-            key,
-            value,
-            topic,
-            reason,
-        } => cmd_set(
-            &store,
-            &CliSet::human(topic, "rule", Some(key), value, reason),
-        ),
-        Command::Decision {
-            key,
-            value,
-            topic,
-            reason,
-        } => cmd_set(
-            &store,
-            &CliSet::human(topic, "decision", Some(key), value, reason),
-        ),
-        Command::Goal { value, topic } => {
-            cmd_set(&store, &CliSet::human(topic, "goal", None, value, None))
-        }
         Command::Set {
-            kind,
+            slot,
             value,
-            key,
             topic,
             status,
-            authority,
             reason,
-        } => cmd_set(
-            &store,
-            &CliSet {
-                topic,
-                kind,
-                key,
-                value,
-                status,
-                authority: StateAuthority::parse(&authority),
-                reason,
-            },
-        ),
-        Command::Accept { slot_key, topic } => cmd_accept(&store, topic, &slot_key),
-        Command::Dismiss { slot_key, topic } => cmd_dismiss(&store, topic, &slot_key),
+        } => cmd_set(&store, topic, &slot, &value, &status, reason.as_deref()),
+        Command::Accept { slot, topic } => cmd_accept(&store, topic, &slot),
+        Command::Dismiss { slot, topic } => cmd_dismiss(&store, topic, &slot),
         Command::Note {
             summary,
             body,
@@ -490,10 +363,7 @@ fn run_topic_cmd(db_path: &Path, command: Command) -> Result<(), Box<dyn std::er
         } => cmd_search(&store, &query, topic.as_deref(), limit, json),
         Command::Bind { topics, dir, ro } => cmd_bind(&store, topics, dir, ro),
         Command::Unbind { topic, dir } => cmd_unbind(&store, topic.as_deref(), dir),
-        Command::Bindings { dir } => cmd_bindings(&store, dir),
-        Command::Close { topic } => cmd_toggle_close(&store, topic, true),
-        Command::Reopen { topic } => cmd_toggle_close(&store, topic, false),
-        Command::Export { topic, out, close } => cmd_export(&store, topic, out, close),
+        Command::Purge { topic } => cmd_purge(&store, topic),
         Command::Connect { .. }
         | Command::Disconnect { .. }
         | Command::Doctor { .. }
@@ -502,75 +372,96 @@ fn run_topic_cmd(db_path: &Path, command: Command) -> Result<(), Box<dyn std::er
     }
 }
 
-fn handle_hook_cmd(db_path: &Path, harness: Harness, event: HookEvent) {
+fn handle_hook_cmd(db_path: &Path, harness_raw: &str, event_raw: &str) {
+    let harness = Harness::parse(harness_raw);
+    let event = HookEvent::parse(event_raw);
+    let (Some(h), Some(ev)) = (harness, event) else {
+        eprintln!("kvar hook warning: ignored unknown hook '{harness_raw} {event_raw}'");
+        if let Some(fallback) = default_fail_open_response(harness, event) {
+            println!("{fallback}");
+        }
+        return;
+    };
+
     let mut stdin_raw = String::new();
     let _ = io::stdin()
         .take(MAX_HOOK_STDIN_BYTES)
         .read_to_string(&mut stdin_raw);
 
-    let result = TopicStore::open(db_path)
+    let result = TopicStore::open_for_hook(db_path)
         .map_err(kvar::hooks::HookError::from)
-        .and_then(|store| handle_hook_event(&store, harness, event, &stdin_raw));
+        .and_then(|store| handle_hook_event(&store, h, ev, &stdin_raw));
 
     match result {
         Ok(Some(out)) => println!("{out}"),
         Ok(None) => {}
         Err(err) => {
             eprintln!("kvar hook warning: {err}");
-            if matches!(harness, Harness::Agy) {
-                if matches!(event, HookEvent::Stop) {
-                    println!(r#"{{"decision":"stop"}}"#);
-                } else if matches!(event, HookEvent::PreTool) {
-                    println!(r#"{{"decision":"allow"}}"#);
-                } else {
-                    println!("{{}}");
-                }
-            } else if matches!(harness, Harness::Opencode) {
-                println!("{{}}");
+            if let Some(fallback) = default_fail_open_response(Some(h), Some(ev)) {
+                println!("{fallback}");
             }
         }
     }
 }
 
 fn cmd_connect(
-    targets: &[Harness],
+    harnesses: &[Harness],
     scope: InstallScope,
     dir: Option<&Path>,
     bin: Option<String>,
     opts: ConnectOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let kvar_bin = bin.unwrap_or_else(resolve_current_bin_string);
-    let reports = connect_harnesses(targets, scope, dir, &kvar_bin, opts)?;
-    for r in reports {
-        println!(
-            "{:<9} {:<6} {:<15} {}",
-            r.harness.as_str(),
-            r.component,
-            r.action,
-            r.path.display()
-        );
+    let reports = connect_harnesses(harnesses, scope, dir, &kvar_bin, opts)?;
+    let mut had_error = false;
+    for r in &reports {
+        if let Some(err) = &r.error {
+            had_error = true;
+            eprintln!("{:<9} {:<6} error: {err}", r.harness.as_str(), r.component);
+        } else {
+            println!(
+                "{:<9} {:<6} {:<18} {}",
+                r.harness.as_str(),
+                r.component,
+                r.action,
+                r.path.display()
+            );
+        }
     }
-    println!(
-        "\nFor Hermes, OpenClaw, Cursor, or any MCP client, point stdio MCP to:\n  command: {kvar_bin}\n  args:    [\"mcp\"]"
-    );
+    println!();
+    println!("For Hermes, OpenClaw, Cursor, or any MCP client, point stdio MCP to:");
+    println!("  command: {kvar_bin}");
+    println!("  args:    [\"mcp\"]");
+    if had_error {
+        return Err("one or more harness configs failed to update".into());
+    }
     Ok(())
 }
 
 fn cmd_disconnect(
-    targets: &[Harness],
+    harnesses: &[Harness],
     scope: InstallScope,
     dir: Option<&Path>,
     opts: ConnectOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let reports = disconnect_harnesses(targets, scope, dir, opts)?;
-    for r in reports {
-        println!(
-            "{:<9} {:<6} {:<15} {}",
-            r.harness.as_str(),
-            r.component,
-            r.action,
-            r.path.display()
-        );
+    let reports = disconnect_harnesses(harnesses, scope, dir, opts)?;
+    let mut had_error = false;
+    for r in &reports {
+        if let Some(err) = &r.error {
+            had_error = true;
+            eprintln!("{:<9} {:<6} error: {err}", r.harness.as_str(), r.component);
+        } else {
+            println!(
+                "{:<9} {:<6} {:<18} {}",
+                r.harness.as_str(),
+                r.component,
+                r.action,
+                r.path.display()
+            );
+        }
+    }
+    if had_error {
+        return Err("one or more harness configs failed to update".into());
     }
     Ok(())
 }
@@ -580,57 +471,55 @@ fn cmd_doctor(
     scope: InstallScope,
     dir: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let diag = diagnose_harnesses(scope, dir)?;
+    let diags = diagnose_harnesses(scope, dir)?;
     println!("Harnesses:");
-    for d in diag {
-        let cli_state = if d.binary_on_path {
-            "found"
-        } else {
-            "not on PATH"
-        };
-        let hooks_state = if d.hooks_installed { "ok" } else { "missing" };
-        let mcp_state = if d.mcp_installed { "ok" } else { "missing" };
+    for d in diags {
+        let cli = if d.cli_found { "found" } else { "not on PATH" };
+        let hooks = if d.hooks_installed { "ok" } else { "missing" };
+        let mcp = if d.mcp_installed { "ok" } else { "missing" };
         println!(
             "  {:<9} cli={:<11} hooks={:<7} mcp={:<7}",
             d.harness.as_str(),
-            cli_state,
-            hooks_state,
-            mcp_state
+            cli,
+            hooks,
+            mcp
         );
     }
 
-    let target_dir = match dir {
+    let inspect_dir = match dir {
         Some(p) => p.to_path_buf(),
         None => std::env::current_dir()?,
     };
     let store = TopicStore::open(db_path)?;
-    let subs = store.resolve_topics_for_cwd(&target_dir)?;
-    println!("\nDirectory: {}", target_dir.display());
+    let subs = store.resolve_topics_for_cwd(&inspect_dir)?;
+    let bindings = store.list_bindings(Some(&inspect_dir))?;
+    println!();
+    println!("Directory: {}", inspect_dir.display());
     println!("Database:  {}", db_path.display());
     if subs.is_empty() {
-        println!(
-            "Topic:     none (not a git repo and no explicit binding; run `kvar bind <topic>`)"
-        );
+        println!("Topics:    (none — not inside a Git repo and no `kvar bind` set)");
     } else {
-        let names: Vec<String> = subs
+        let rendered: Vec<String> = subs
             .iter()
             .map(|s| format!("{} ({})", s.topic, s.mode.as_str()))
             .collect();
-        println!("Topics:    {}", names.join(", "));
-        if let Some(primary) = subs.first() {
-            let pending = store.list_pending_challenges(Some(&primary.topic))?;
-            if pending.is_empty() {
-                println!("Challenges: 0 pending");
-            } else {
-                println!("Challenges: {} pending", pending.len());
-                for ch in pending {
-                    println!(
-                        "  - {} -> \"{}\" (run `kvar accept {}` or `kvar dismiss {}`)",
-                        ch.slot_key, ch.challenge, ch.slot_key, ch.slot_key
-                    );
-                }
-            }
-        }
+        println!("Topics:    {}", rendered.join(", "));
+    }
+    if !bindings.is_empty() {
+        let rendered: Vec<String> = bindings
+            .iter()
+            .map(|b| format!("{} ({})", b.topic, b.mode.as_str()))
+            .collect();
+        println!("Bindings:  {}", rendered.join(", "));
+    }
+
+    let challenges = store.list_pending_challenges(None)?;
+    println!("Challenges: {} pending", challenges.len());
+    for c in challenges {
+        println!(
+            "  {} {} -> {} (by {})",
+            c.topic, c.slot_key, c.challenge, c.challenge_author
+        );
     }
     Ok(())
 }
@@ -639,22 +528,20 @@ fn resolve_cli_topic(
     store: &TopicStore,
     explicit: Option<String>,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    if let Some(t) = explicit {
+    if let Some(t) = explicit
+        && !t.trim().is_empty()
+    {
         return Ok(t);
     }
     let cwd = std::env::current_dir()?;
     let subs = store.resolve_topics_for_cwd(&cwd)?;
-    if let Some(rw) = subs.iter().find(|s| s.mode == SubscriptionMode::Rw) {
-        return Ok(rw.topic.clone());
-    }
     if let Some(first) = subs.into_iter().next() {
         return Ok(first.topic);
     }
-    Err(format!(
-        "no active topic for {} (pass --topic <name> or run `kvar bind <name>`)",
-        cwd.display()
+    Err(
+        "could not infer topic from current directory; pass `-t <topic>` or run `kvar bind <topic>`"
+            .into(),
     )
-    .into())
 }
 
 fn cmd_status(
@@ -669,7 +556,7 @@ fn cmd_status(
             let packet = store.bootstrap_snapshot(&resolved, None)?;
             println!("{}", serde_json::to_string_pretty(&packet)?);
         } else {
-            println!("{}", store.render_topic_markdown(&resolved)?);
+            println!("{}", store.render_topic_markdown(&resolved, None)?);
         }
         return Ok(());
     }
@@ -680,7 +567,7 @@ fn cmd_status(
             let packet = store.bootstrap_snapshot(&resolved, None)?;
             serde_json::to_string_pretty(&packet)?
         } else {
-            store.render_topic_markdown(&resolved)?
+            store.render_topic_markdown(&resolved, None)?
         };
         if rendered != last {
             println!("\x1b[2J\x1b[H{rendered}");
@@ -691,65 +578,32 @@ fn cmd_status(
     }
 }
 
-struct CliSet {
+fn cmd_set(
+    store: &TopicStore,
     topic: Option<String>,
-    kind: String,
-    key: Option<String>,
-    value: String,
-    status: String,
-    authority: StateAuthority,
-    reason: Option<String>,
-}
-
-impl CliSet {
-    fn human(
-        topic: Option<String>,
-        kind: &str,
-        key: Option<String>,
-        value: String,
-        reason: Option<String>,
-    ) -> Self {
-        Self {
-            topic,
-            kind: kind.into(),
-            key,
-            value,
-            status: "active".into(),
-            authority: StateAuthority::Human,
-            reason,
-        }
-    }
-}
-
-fn cmd_set(store: &TopicStore, args: &CliSet) -> Result<(), Box<dyn std::error::Error>> {
-    let topic = resolve_cli_topic(store, args.topic.clone())?;
-    let cwd = std::env::current_dir()
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    slot_id: &str,
+    value: &str,
+    status: &str,
+    reason: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let resolved = resolve_cli_topic(store, topic)?;
+    let cwd = std::env::current_dir()?;
+    store.ensure_topic_writable_for_cwd(&cwd, &resolved)?;
     let slot = store.upsert_state(&UpsertStateRequest {
-        topic: &topic,
-        kind: &args.kind,
-        key: args.key.as_deref(),
-        value: &args.value,
-        status: &args.status,
+        topic: &resolved,
+        slot: slot_id,
+        value,
+        status,
         author_session: "cli",
         harness: "cli",
-        cwd: &cwd,
-        authority: args.authority,
-        reason: args.reason.as_deref(),
+        cwd: &cwd.to_string_lossy(),
+        authority: StateAuthority::Human,
+        reason,
     })?;
-    if slot.challenged {
-        println!(
-            "Challenged human slot {} {} (seq={}); human truth kept: {}",
-            slot.topic, slot.slot_key, slot.challenge_seq, slot.value
-        );
-    } else {
-        println!(
-            "Set {} [{}, {}] {} = {} (seq={})",
-            slot.topic, slot.authority, slot.status, slot.slot_key, slot.value, slot.updated_seq
-        );
-    }
+    println!(
+        "Set {} [{}, {}] {} = {} (seq={})",
+        slot.topic, slot.authority, slot.status, slot.slot_key, slot.value, slot.updated_seq
+    );
     Ok(())
 }
 
@@ -759,14 +613,12 @@ fn cmd_accept(
     slot_key: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let resolved = resolve_cli_topic(store, topic)?;
-    let cwd = std::env::current_dir()
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let slot = store.accept_challenge(&resolved, slot_key, &cwd)?;
+    let cwd = std::env::current_dir()?;
+    store.ensure_topic_writable_for_cwd(&cwd, &resolved)?;
+    let slot = store.accept_challenge(&resolved, slot_key, &cwd.to_string_lossy())?;
     println!(
-        "Accepted challenge on {} {} -> {} (human, seq={})",
-        slot.topic, slot.slot_key, slot.value, slot.updated_seq
+        "Accepted challenge on {} [human, {}] {} = {} (seq={})",
+        slot.topic, slot.status, slot.slot_key, slot.value, slot.updated_seq
     );
     Ok(())
 }
@@ -777,9 +629,11 @@ fn cmd_dismiss(
     slot_key: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let resolved = resolve_cli_topic(store, topic)?;
+    let cwd = std::env::current_dir()?;
+    store.ensure_topic_writable_for_cwd(&cwd, &resolved)?;
     let slot = store.dismiss_challenge(&resolved, slot_key)?;
     println!(
-        "Dismissed challenge on {} {}; human truth kept: {}",
+        "Dismissed challenge on {} (kept human {} = {})",
         slot.topic, slot.slot_key, slot.value
     );
     Ok(())
@@ -793,32 +647,29 @@ fn cmd_note(
     files: Vec<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let resolved = resolve_cli_topic(store, topic)?;
-    let cwd = std::env::current_dir()
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let cwd = std::env::current_dir()?;
+    store.ensure_topic_writable_for_cwd(&cwd, &resolved)?;
     let touches: Vec<FileTouch> = files
         .into_iter()
         .map(|p| FileTouch {
             path: p,
-            op: "read".to_string(),
+            op: "read".into(),
         })
         .collect();
-    let full = body.unwrap_or(summary);
     if let Some(entry) = store.publish_turn(&PublishTurnRequest {
         topic: &resolved,
         session_id: "cli",
         harness: "cli",
-        cwd: &cwd,
+        cwd: &cwd.to_string_lossy(),
         kind: "note",
-        prompt: summary,
-        assistant_text: full,
+        summary,
+        prompt: "",
+        body: body.unwrap_or(""),
         files: &touches,
-        reject_secrets: true,
+        explicit: true,
+        event_id: "",
     })? {
-        println!("Posted {}#{}", entry.topic, entry.seq);
-    } else {
-        println!("Skipped (empty or recent duplicate).");
+        println!("Posted {}#{}: {}", entry.topic, entry.seq, entry.summary);
     }
     Ok(())
 }
@@ -828,11 +679,11 @@ fn cmd_ls(store: &TopicStore, all: bool, json: bool) -> Result<(), Box<dyn std::
     if json {
         println!("{}", serde_json::to_string_pretty(&list)?);
     } else if list.is_empty() {
-        println!("No topics.");
+        println!("No topics yet.");
     } else {
         for t in list {
             println!(
-                "{}\t{}\tseq={}\tstate={}\tsessions={}",
+                "{:<36} {:<8} seq={:<5} state={:<3} active_sessions={}",
                 t.name, t.status, t.latest_seq, t.active_state_count, t.active_sessions
             );
         }
@@ -849,31 +700,30 @@ fn cmd_read(
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let resolved = resolve_cli_topic(store, topic)?;
-    if let Some(s) = seq {
-        let entry = store.read_entry(&resolved, s)?;
+    if let Some(n) = seq {
+        let entry = store.read_entry(&resolved, n)?;
         if json {
             println!("{}", serde_json::to_string_pretty(&entry)?);
         } else {
             println!(
-                "#{} [{}] ({})\n{}\n",
-                entry.seq,
-                entry.author_session,
-                entry.kind,
-                entry.full_body.unwrap_or(entry.summary)
+                "#{} [{}] ({}) {}",
+                entry.seq, entry.author, entry.kind, entry.summary
             );
+            if let Some(body) = entry.body
+                && !body.is_empty()
+            {
+                println!("\n{body}");
+            }
         }
     } else {
         let entries = store.read_since(&resolved, since, limit)?;
         if json {
             println!("{}", serde_json::to_string_pretty(&entries)?);
         } else if entries.is_empty() {
-            println!("No entries.");
+            println!("No entries after seq {since}.");
         } else {
             for e in entries {
-                println!(
-                    "#{} [{}] ({}): {}",
-                    e.seq, e.author_session, e.kind, e.summary
-                );
+                println!("#{} [{}] ({}): {}", e.seq, e.author, e.kind, e.summary);
             }
         }
     }
@@ -895,16 +745,12 @@ fn cmd_search(
     } else {
         for h in hits {
             println!(
-                "{}#{} [{}]: {}",
-                h.topic,
-                h.seq,
-                h.author_session,
-                if h.snippet.trim().is_empty() {
-                    h.summary
-                } else {
-                    h.snippet
-                }
+                "{}#{} [{}] ({}): {}",
+                h.topic, h.seq, h.author, h.kind, h.summary
             );
+            if !h.snippet.is_empty() {
+                println!("  {}", h.snippet);
+            }
         }
     }
     Ok(())
@@ -917,27 +763,21 @@ fn cmd_bind(
     ro: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let target_dir = match dir {
-        Some(d) => d,
+        Some(p) => p,
         None => std::env::current_dir()?,
     };
     for raw in topics {
-        let (name, mode) = match raw.rsplit_once(':') {
-            Some((lhs, rhs))
-                if rhs.eq_ignore_ascii_case("ro") || rhs.eq_ignore_ascii_case("rw") =>
-            {
-                (lhs, SubscriptionMode::parse(rhs))
-            }
-            _ => (
-                raw.as_str(),
-                if ro {
-                    SubscriptionMode::Ro
-                } else {
-                    SubscriptionMode::Rw
-                },
-            ),
+        let (name, mode) = if let Some(stripped) = raw.strip_suffix(":ro") {
+            (stripped, SubscriptionMode::ReadOnly)
+        } else if let Some(stripped) = raw.strip_suffix(":rw") {
+            (stripped, SubscriptionMode::ReadWrite)
+        } else if ro {
+            (raw.as_str(), SubscriptionMode::ReadOnly)
+        } else {
+            (raw.as_str(), SubscriptionMode::ReadWrite)
         };
         let b = store.bind_directory(&target_dir, name, mode)?;
-        println!("Bound {} -> {} ({})", b.dir_path, b.topic, b.mode.as_str());
+        println!("Bound {} -> {} ({})", b.dir, b.topic, b.mode.as_str());
     }
     Ok(())
 }
@@ -948,86 +788,20 @@ fn cmd_unbind(
     dir: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let target_dir = match dir {
-        Some(d) => d,
+        Some(p) => p,
         None => std::env::current_dir()?,
     };
     let removed = store.unbind_directory(&target_dir, topic)?;
-    println!("Removed {removed} binding(s) for {}.", target_dir.display());
+    println!("Removed {removed} binding(s) for {}", target_dir.display());
     Ok(())
 }
 
-fn cmd_bindings(
-    store: &TopicStore,
-    dir: Option<PathBuf>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let bindings = store.list_bindings(dir.as_deref())?;
-    if bindings.is_empty() {
-        println!("No explicit bindings.");
-    } else {
-        for b in bindings {
-            println!("{}\t{}\t{}", b.dir_path, b.topic, b.mode.as_str());
-        }
-    }
-    let cwd = match dir {
-        Some(d) => d,
-        None => std::env::current_dir()?,
-    };
-    let active = store.resolve_topics_for_cwd(&cwd)?;
-    let summary: Vec<String> = active
-        .into_iter()
-        .map(|s| format!("{} ({})", s.topic, s.mode.as_str()))
-        .collect();
-    if summary.is_empty() {
-        println!("\nResolved for {}: none", cwd.display());
-    } else {
-        println!("\nResolved for {}: {}", cwd.display(), summary.join(", "));
-    }
-    Ok(())
-}
-
-fn cmd_toggle_close(
-    store: &TopicStore,
-    topic: Option<String>,
-    close: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn cmd_purge(store: &TopicStore, topic: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     let resolved = resolve_cli_topic(store, topic)?;
-    let changed = if close {
-        store.close_topic(&resolved)?
+    if store.purge_topic(&resolved)? {
+        println!("Purged topic {resolved} and all its stored history.");
     } else {
-        store.reopen_topic(&resolved)?
-    };
-    if changed {
-        println!(
-            "{} topic '{resolved}'.",
-            if close { "Closed" } else { "Reopened" }
-        );
-    } else {
-        println!("Topic '{resolved}' not found.");
-    }
-    Ok(())
-}
-
-fn cmd_export(
-    store: &TopicStore,
-    topic: Option<String>,
-    out: Option<PathBuf>,
-    close: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let resolved = resolve_cli_topic(store, topic)?;
-    let md = store.render_topic_markdown(&resolved)?;
-    if let Some(path) = out {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&path, format!("{md}\n"))?;
-        println!("Exported '{resolved}' -> {}", path.display());
-    } else {
-        println!("{md}");
-    }
-    if close {
-        let _ = store.close_topic(&resolved)?;
+        println!("Topic {resolved} not found.");
     }
     Ok(())
 }
@@ -1043,17 +817,15 @@ fn default_state_dir() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
         && !xdg.trim().is_empty()
     {
-        return Path::new(&xdg).join("kvar");
+        return PathBuf::from(xdg).join("kvar");
     }
     if let Ok(home) = std::env::var("HOME")
         && !home.trim().is_empty()
     {
-        return Path::new(&home).join(".local/state/kvar");
+        return PathBuf::from(home)
+            .join(".local")
+            .join("state")
+            .join("kvar");
     }
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA")
-        && !local_app_data.trim().is_empty()
-    {
-        return Path::new(&local_app_data).join("kvar");
-    }
-    PathBuf::from(".kvar")
+    PathBuf::from(".kvar-state")
 }

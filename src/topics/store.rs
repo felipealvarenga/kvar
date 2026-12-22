@@ -1,21 +1,22 @@
-use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Component, Path};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
 use crate::db::truncate_utf8;
 use crate::secrets;
 
 use super::render::slot_kind_priority;
-use super::resolve::detect_git_root;
 use super::{
-    ACTIVE_SIBLING_WINDOW_SECS, DEDUPE_WINDOW_SECS, DEFAULT_HOT_FILES, DEFAULT_RECENT_TURNS,
-    FileTouch, HotFile, MAX_HASH_FILE_BYTES, MAX_TURN_SUMMARY_BYTES, SessionPresence, StateSlot,
-    SubscriptionMode, TopicBinding, TopicEntry, TopicError, TopicSearchHit,
+    ACTIVE_SIBLING_WINDOW_SECS, DEFAULT_RECENT_TURNS, MAX_HASH_FILE_BYTES, MAX_TURN_SUMMARY_BYTES,
+    SessionPresence, StateSlot, SubscriptionMode, TopicBinding, TopicEntry, TopicError,
+    TopicSearchHit,
 };
+
+const SCHEMA_VERSION: &str = "3";
 
 const STOPWORDS: &[&str] = &[
     "a", "an", "and", "are", "as", "at", "be", "by", "can", "com", "como", "da", "das", "de", "do",
@@ -30,25 +31,39 @@ pub(super) struct StateWrite<'a> {
     pub(super) kind: &'a str,
     pub(super) value: &'a str,
     pub(super) status: &'a str,
-    pub(super) author_session: &'a str,
+    pub(super) author: &'a str,
     pub(super) harness: &'a str,
-    pub(super) cwd: &'a str,
+    pub(super) seq: i64,
+    pub(super) now: i64,
+    pub(super) prev_seq: i64,
     pub(super) authority: &'a str,
     pub(super) reason: &'a str,
-    pub(super) seq: i64,
-    pub(super) prev_value: &'a str,
-    pub(super) prev_seq: i64,
-    pub(super) now: i64,
 }
 
 pub(super) fn record_state_slot_tx(
-    conn: &Connection,
+    tx: &Connection,
     w: &StateWrite<'_>,
-) -> Result<(), rusqlite::Error> {
-    conn.execute(
+) -> Result<StateSlot, TopicError> {
+    if w.prev_seq > 0 {
+        let prev_id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM topic_entries WHERE topic = ?1 AND seq = ?2",
+                params![w.topic, w.prev_seq],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(rowid) = prev_id {
+            tx.execute(
+                "DELETE FROM topic_entries_fts WHERE rowid = ?1",
+                params![rowid],
+            )?;
+        }
+    }
+
+    tx.execute(
         "INSERT INTO topic_state
-            (topic, slot_key, kind, value, status, author, updated_seq, updated_at, prev_value, prev_seq, authority, reason, challenge, challenge_author, challenge_reason, challenge_seq)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, '', '', '', 0)
+            (topic, slot_key, kind, value, status, author, updated_seq, updated_at, prev_seq, authority, reason, challenge, challenge_status, challenge_author, challenge_reason, challenge_seq)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, '', '', '', '', 0)
          ON CONFLICT(topic, slot_key) DO UPDATE SET
             kind = excluded.kind,
             value = excluded.value,
@@ -56,11 +71,11 @@ pub(super) fn record_state_slot_tx(
             author = excluded.author,
             updated_seq = excluded.updated_seq,
             updated_at = excluded.updated_at,
-            prev_value = excluded.prev_value,
             prev_seq = excluded.prev_seq,
             authority = excluded.authority,
             reason = excluded.reason,
             challenge = '',
+            challenge_status = '',
             challenge_author = '',
             challenge_reason = '',
             challenge_seq = 0",
@@ -70,197 +85,211 @@ pub(super) fn record_state_slot_tx(
             w.kind,
             w.value,
             w.status,
-            w.author_session,
+            w.author,
             w.seq,
             w.now,
-            w.prev_value,
             w.prev_seq,
             w.authority,
             w.reason
         ],
     )?;
+
     let summary = truncate_utf8(
         &format!("[{}:{}] {} = {}", w.kind, w.status, w.slot_key, w.value),
         MAX_TURN_SUMMARY_BYTES,
     );
-    conn.execute(
-        "DELETE FROM topic_entries_fts
-         WHERE topic = ?1 AND seq IN (
-             SELECT seq FROM topic_entries
-             WHERE topic = ?1 AND kind = 'state' AND prompt_summary = ?2
-         )",
-        params![w.topic, w.slot_key],
-    )?;
+    let body = if w.reason.is_empty() {
+        w.value.to_string()
+    } else {
+        format!("{}\nREASON: {}", w.value, w.reason)
+    };
     insert_entry_row(
-        conn,
+        tx,
         &EntryRow {
             topic: w.topic,
             seq: w.seq,
-            author_session: w.author_session,
+            author: w.author,
             harness: w.harness,
             kind: "state",
-            prompt_summary: w.slot_key,
+            slot_key: w.slot_key,
             summary: &summary,
-            files: &[],
-            full_body: w.value,
+            files_json: "[]",
+            body: &body,
+            event_id: "",
             now: w.now,
         },
+        w.status == "active",
     )?;
-    let presence_note = format!("updated {}", w.slot_key);
-    touch_session_tx(
-        conn,
-        &SessionTouch {
-            session_id: w.author_session,
-            topic: w.topic,
-            harness: w.harness,
-            cwd: w.cwd,
-            seen_seq: Some(w.seq),
-            activity: Some(&presence_note),
-            now: w.now,
-        },
-    )?;
-    conn.execute(
-        "UPDATE topics SET updated_at = ?1 WHERE name = ?2",
-        params![w.now, w.topic],
-    )?;
-    Ok(())
+
+    Ok(StateSlot {
+        topic: w.topic.to_string(),
+        slot_key: w.slot_key.to_string(),
+        kind: w.kind.to_string(),
+        value: w.value.to_string(),
+        status: w.status.to_string(),
+        author: w.author.to_string(),
+        updated_seq: w.seq,
+        updated_at: w.now,
+        prev_seq: w.prev_seq,
+        authority: w.authority.to_string(),
+        reason: w.reason.to_string(),
+        challenge: String::new(),
+        challenge_status: String::new(),
+        challenge_author: String::new(),
+        challenge_reason: String::new(),
+        challenge_seq: 0,
+        challenged: false,
+    })
 }
 
 pub(super) struct SlotChallengeWrite<'a> {
     pub(super) topic: &'a str,
     pub(super) slot_key: &'a str,
+    pub(super) kind: &'a str,
+    pub(super) current: &'a StateSlot,
     pub(super) proposed_value: &'a str,
-    pub(super) reason: &'a str,
-    pub(super) author_session: &'a str,
+    pub(super) proposed_status: &'a str,
+    pub(super) author: &'a str,
     pub(super) harness: &'a str,
     pub(super) cwd: &'a str,
-    pub(super) seq: i64,
+    pub(super) branch: &'a str,
+    pub(super) reason: &'a str,
     pub(super) now: i64,
 }
 
 pub(super) fn apply_slot_challenge_tx(
-    conn: &Connection,
-    cur: &StateSlot,
+    tx: &Connection,
     w: &SlotChallengeWrite<'_>,
-) -> Result<StateSlot, rusqlite::Error> {
-    record_slot_challenge_tx(conn, w)?;
-    let mut challenged = cur.clone();
-    challenged.challenge = w.proposed_value.to_string();
-    challenged.challenge_author = w.author_session.to_string();
-    challenged.challenge_reason = w.reason.to_string();
-    challenged.challenge_seq = w.seq;
-    challenged.challenged = true;
-    Ok(challenged)
+) -> Result<StateSlot, TopicError> {
+    let seq = next_seq(tx, w.topic)?;
+    let slot = record_slot_challenge_tx(tx, w, seq)?;
+    touch_session_tx(
+        tx,
+        &SessionTouch {
+            session_id: w.author,
+            topic: w.topic,
+            harness: w.harness,
+            cwd: w.cwd,
+            branch: w.branch,
+            activity: &format!("challenged {}", w.slot_key),
+            now: w.now,
+        },
+    )?;
+    Ok(slot)
 }
 
 fn record_slot_challenge_tx(
-    conn: &Connection,
+    tx: &Connection,
     w: &SlotChallengeWrite<'_>,
-) -> Result<(), rusqlite::Error> {
-    conn.execute(
+    seq: i64,
+) -> Result<StateSlot, TopicError> {
+    tx.execute(
         "UPDATE topic_state
          SET challenge = ?1,
-             challenge_author = ?2,
-             challenge_reason = ?3,
-             challenge_seq = ?4,
-             updated_at = ?5
+             challenge_status = ?2,
+             challenge_author = ?3,
+             challenge_reason = ?4,
+             challenge_seq = ?5
          WHERE topic = ?6 AND slot_key = ?7",
         params![
             w.proposed_value,
-            w.author_session,
+            w.proposed_status,
+            w.author,
             w.reason,
-            w.seq,
-            w.now,
+            seq,
             w.topic,
             w.slot_key
         ],
     )?;
     let summary = truncate_utf8(
-        &format!("[challenge] {} -> {}", w.slot_key, w.proposed_value),
+        &format!(
+            "[challenge:{}:{}] {} => {}",
+            w.kind, w.proposed_status, w.slot_key, w.proposed_value
+        ),
         MAX_TURN_SUMMARY_BYTES,
     );
+    let body = if w.reason.is_empty() {
+        format!("CHALLENGE ({}): {}", w.proposed_status, w.proposed_value)
+    } else {
+        format!(
+            "CHALLENGE ({}): {}\nREASON: {}",
+            w.proposed_status, w.proposed_value, w.reason
+        )
+    };
     insert_entry_row(
-        conn,
+        tx,
         &EntryRow {
             topic: w.topic,
-            seq: w.seq,
-            author_session: w.author_session,
+            seq,
+            author: w.author,
             harness: w.harness,
-            kind: "state",
-            prompt_summary: w.slot_key,
+            kind: "challenge",
+            slot_key: w.slot_key,
             summary: &summary,
-            files: &[],
-            full_body: w.proposed_value,
+            files_json: "[]",
+            body: &body,
+            event_id: "",
             now: w.now,
         },
+        true,
     )?;
-    let presence_note = format!("challenged {}", w.slot_key);
-    touch_session_tx(
-        conn,
-        &SessionTouch {
-            session_id: w.author_session,
-            topic: w.topic,
-            harness: w.harness,
-            cwd: w.cwd,
-            seen_seq: Some(w.seq),
-            activity: Some(&presence_note),
-            now: w.now,
-        },
-    )?;
-    conn.execute(
-        "UPDATE topics SET updated_at = ?1 WHERE name = ?2",
-        params![w.now, w.topic],
-    )?;
-    Ok(())
+
+    let mut updated = w.current.clone();
+    updated.challenge = w.proposed_value.to_string();
+    updated.challenge_status = w.proposed_status.to_string();
+    updated.challenge_author = w.author.to_string();
+    updated.challenge_reason = w.reason.to_string();
+    updated.challenge_seq = seq;
+    updated.challenged = true;
+    Ok(updated)
 }
 
 pub(super) fn stamp_entry_author_tx(
-    conn: &Connection,
+    tx: &Connection,
     topic: &str,
     seq: i64,
-    session_id: &str,
+    author: &str,
     harness: &str,
-    cwd: &str,
-    now: i64,
-) -> Result<bool, rusqlite::Error> {
-    let rows = conn.execute(
-        "UPDATE topic_entries
-         SET author_session = ?1, harness = ?2
-         WHERE topic = ?3 AND seq = ?4
-           AND author_session = 'stdio' AND harness = 'mcp'",
-        params![session_id, harness, topic, seq],
-    )?;
-    if rows == 0 {
+) -> Result<bool, TopicError> {
+    let row: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT author, kind, slot_key FROM topic_entries WHERE topic = ?1 AND seq = ?2",
+            params![topic, seq],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((cur_author, kind, slot_key)) = row else {
+        return Ok(false);
+    };
+    if !cur_author.starts_with("mcp:") {
         return Ok(false);
     }
-    conn.execute(
-        "UPDATE topic_state
-         SET author = ?1
-         WHERE topic = ?2 AND updated_seq = ?3 AND author = 'stdio'",
-        params![session_id, topic, seq],
+    tx.execute(
+        "UPDATE topic_entries SET author = ?1, harness = ?2 WHERE topic = ?3 AND seq = ?4",
+        params![author, harness, topic, seq],
     )?;
-    conn.execute(
-        "UPDATE topic_state
-         SET challenge_author = ?1
-         WHERE topic = ?2 AND challenge_seq = ?3 AND challenge_author = 'stdio'",
-        params![session_id, topic, seq],
-    )?;
-    touch_session_tx(
-        conn,
-        &SessionTouch {
-            session_id,
-            topic,
-            harness,
-            cwd,
-            seen_seq: Some(seq),
-            activity: None,
-            now,
-        },
-    )?;
+    if kind == "state" && !slot_key.is_empty() {
+        tx.execute(
+            "UPDATE topic_state SET author = ?1
+             WHERE topic = ?2 AND slot_key = ?3 AND updated_seq = ?4 AND author LIKE 'mcp:%'",
+            params![author, topic, slot_key, seq],
+        )?;
+    } else if kind == "challenge" && !slot_key.is_empty() {
+        tx.execute(
+            "UPDATE topic_state SET challenge_author = ?1
+             WHERE topic = ?2 AND slot_key = ?3 AND challenge_seq = ?4 AND challenge_author LIKE 'mcp:%'",
+            params![author, topic, slot_key, seq],
+        )?;
+    }
     Ok(true)
 }
 
-const TOPICS_SCHEMA_SQL: &str = "
+const TOPICS_SCHEMA_SQL: &str = r"
+CREATE TABLE IF NOT EXISTS topics_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS topics (
     name TEXT PRIMARY KEY,
     status TEXT NOT NULL DEFAULT 'active',
@@ -277,224 +306,172 @@ CREATE TABLE IF NOT EXISTS topic_state (
     author TEXT NOT NULL,
     updated_seq INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
-    prev_value TEXT NOT NULL DEFAULT '',
     prev_seq INTEGER NOT NULL DEFAULT 0,
+    authority TEXT NOT NULL DEFAULT 'agent',
+    reason TEXT NOT NULL DEFAULT '',
+    challenge TEXT NOT NULL DEFAULT '',
+    challenge_status TEXT NOT NULL DEFAULT '',
+    challenge_author TEXT NOT NULL DEFAULT '',
+    challenge_reason TEXT NOT NULL DEFAULT '',
+    challenge_seq INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (topic, slot_key)
 );
-CREATE INDEX IF NOT EXISTS idx_topic_state_active
-    ON topic_state(topic, status, updated_seq DESC);
 
 CREATE TABLE IF NOT EXISTS topic_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     topic TEXT NOT NULL,
     seq INTEGER NOT NULL,
-    author_session TEXT NOT NULL,
+    author TEXT NOT NULL,
     harness TEXT NOT NULL,
     kind TEXT NOT NULL,
-    prompt_summary TEXT NOT NULL DEFAULT '',
+    slot_key TEXT NOT NULL DEFAULT '',
     summary TEXT NOT NULL,
     files_json TEXT NOT NULL DEFAULT '[]',
-    full_body TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL DEFAULT '',
+    event_id TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
-    PRIMARY KEY (topic, seq)
+    UNIQUE(topic, seq)
 );
+
 CREATE INDEX IF NOT EXISTS idx_topic_entries_created
     ON topic_entries(topic, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_topic_entries_event
+    ON topic_entries(topic, author, event_id)
+    WHERE event_id != '';
 
 CREATE VIRTUAL TABLE IF NOT EXISTS topic_entries_fts USING fts5(
     topic UNINDEXED,
     seq UNINDEXED,
-    prompt_summary,
+    slot_key,
     summary,
-    files_text,
-    full_body,
-    tokenize='unicode61 remove_diacritics 2'
+    body,
+    files
 );
-
-CREATE TABLE IF NOT EXISTS topic_files (
-    topic TEXT NOT NULL,
-    path TEXT NOT NULL,
-    read_count INTEGER NOT NULL DEFAULT 0,
-    edit_count INTEGER NOT NULL DEFAULT 0,
-    last_op TEXT NOT NULL,
-    last_author TEXT NOT NULL,
-    last_seq INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    PRIMARY KEY (topic, path)
-);
-CREATE INDEX IF NOT EXISTS idx_topic_files_hot
-    ON topic_files(topic, edit_count DESC, read_count DESC, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS topic_sessions (
     session_id TEXT NOT NULL,
     topic TEXT NOT NULL,
     harness TEXT NOT NULL,
-    cwd TEXT NOT NULL DEFAULT '',
+    cwd TEXT NOT NULL,
+    branch TEXT NOT NULL DEFAULT '',
     last_seen_seq INTEGER NOT NULL DEFAULT 0,
     bootstrapped INTEGER NOT NULL DEFAULT 0,
     last_activity TEXT NOT NULL DEFAULT '',
     last_active_at INTEGER NOT NULL,
-    last_conflict_ts INTEGER NOT NULL DEFAULT 0,
+    last_pre_edit_seq INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (session_id, topic)
 );
+
 CREATE INDEX IF NOT EXISTS idx_topic_sessions_active
     ON topic_sessions(topic, last_active_at DESC);
 
 CREATE TABLE IF NOT EXISTS topic_session_files (
-    topic TEXT NOT NULL,
     session_id TEXT NOT NULL,
+    topic TEXT NOT NULL,
+    checkout_root TEXT NOT NULL,
     path TEXT NOT NULL,
-    op TEXT NOT NULL,
-    updated_at INTEGER NOT NULL,
-    PRIMARY KEY (topic, session_id, path)
+    last_read_at INTEGER NOT NULL DEFAULT 0,
+    last_edit_at INTEGER NOT NULL DEFAULT 0,
+    edit_version INTEGER NOT NULL DEFAULT 0,
+    content_hash TEXT NOT NULL DEFAULT '',
+    content_state TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (session_id, topic, checkout_root, path)
 );
+
 CREATE INDEX IF NOT EXISTS idx_topic_session_files_lookup
-    ON topic_session_files(topic, path, updated_at DESC);
+    ON topic_session_files(topic, checkout_root, path, last_edit_at DESC);
+
+CREATE TABLE IF NOT EXISTS topic_conflict_acks (
+    session_id TEXT NOT NULL,
+    topic TEXT NOT NULL,
+    checkout_root TEXT NOT NULL,
+    path TEXT NOT NULL,
+    acked_edit_version INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (session_id, topic, checkout_root, path)
+);
 
 CREATE TABLE IF NOT EXISTS topic_bindings (
-    dir_path TEXT NOT NULL,
+    dir TEXT NOT NULL,
     topic TEXT NOT NULL,
     mode TEXT NOT NULL DEFAULT 'rw',
-    PRIMARY KEY (dir_path, topic)
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (dir, topic)
 );
+";
 
-CREATE TABLE IF NOT EXISTS topics_meta (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);";
-
-const TOPICS_SCHEMA_VERSION: &str = "2";
-
-pub(super) fn init_topics_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
-    let current_ver: Option<String> = conn
-        .query_row(
-            "SELECT value FROM topics_meta WHERE key = 'schema_version'",
-            [],
-            |r| r.get(0),
-        )
-        .ok();
-    if current_ver.as_deref() == Some(TOPICS_SCHEMA_VERSION) {
+pub(super) fn init_topics_schema(conn: &mut Connection) -> Result<(), TopicError> {
+    if read_schema_version(conn)? == Some(SCHEMA_VERSION.to_string()) {
         return Ok(());
     }
-    conn.execute_batch(TOPICS_SCHEMA_SQL)?;
-    for (table, col, def) in [
-        ("topic_state", "prev_value", "TEXT NOT NULL DEFAULT ''"),
-        ("topic_state", "prev_seq", "INTEGER NOT NULL DEFAULT 0"),
-        ("topic_state", "authority", "TEXT NOT NULL DEFAULT 'agent'"),
-        ("topic_state", "reason", "TEXT NOT NULL DEFAULT ''"),
-        ("topic_state", "challenge", "TEXT NOT NULL DEFAULT ''"),
-        (
-            "topic_state",
-            "challenge_author",
-            "TEXT NOT NULL DEFAULT ''",
-        ),
-        (
-            "topic_state",
-            "challenge_reason",
-            "TEXT NOT NULL DEFAULT ''",
-        ),
-        ("topic_state", "challenge_seq", "INTEGER NOT NULL DEFAULT 0"),
-        (
-            "topic_sessions",
-            "last_conflict_ts",
-            "INTEGER NOT NULL DEFAULT 0",
-        ),
-        (
-            "topic_sessions",
-            "last_pre_edit_seq",
-            "INTEGER NOT NULL DEFAULT 0",
-        ),
-        (
-            "topic_session_files",
-            "content_sha256",
-            "TEXT NOT NULL DEFAULT ''",
-        ),
-    ] {
-        ensure_column(conn, table, col, def)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    match read_schema_version(&tx)? {
+        Some(v) if v == SCHEMA_VERSION => {
+            tx.commit()?;
+            return Ok(());
+        }
+        Some(other) => {
+            return Err(TopicError::UnsupportedSchema(format!(
+                "database schema version '{other}' is incompatible with kvar schema v{SCHEMA_VERSION}"
+            )));
+        }
+        None => {}
     }
-    conn.execute(
-        "INSERT INTO topics_meta (key, value) VALUES ('schema_version', ?1)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![TOPICS_SCHEMA_VERSION],
+    tx.execute_batch(TOPICS_SCHEMA_SQL)?;
+    tx.execute(
+        "INSERT OR REPLACE INTO topics_meta (key, value) VALUES ('schema_version', ?1)",
+        params![SCHEMA_VERSION],
     )?;
+    tx.commit()?;
     Ok(())
 }
 
-fn ensure_column(
-    conn: &Connection,
-    table: &str,
-    column: &str,
-    definition: &str,
-) -> Result<(), rusqlite::Error> {
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let cols: Vec<String> = stmt
-        .query_map([], |row| row.get::<_, String>(1))?
-        .flatten()
-        .collect();
-    if !cols.iter().any(|c| c == column) {
-        conn.execute_batch(&format!(
-            "ALTER TABLE {table} ADD COLUMN {column} {definition};"
-        ))?;
+fn read_schema_version(conn: &Connection) -> Result<Option<String>, rusqlite::Error> {
+    let has_meta: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'topics_meta')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_meta {
+        return Ok(None);
     }
-    Ok(())
+    conn.query_row(
+        "SELECT value FROM topics_meta WHERE key = 'schema_version'",
+        [],
+        |r| r.get(0),
+    )
+    .optional()
 }
 
 pub(super) fn sanitize_turn_text(
-    raw_prompt: &str,
-    raw_body: &str,
-    reject_secrets: bool,
-) -> Result<(String, String), TopicError> {
-    if !reject_secrets {
-        return Ok((
-            secrets::redact_lines(raw_prompt),
-            secrets::redact_lines(raw_body),
-        ));
+    input: &str,
+    explicit: bool,
+    field: &str,
+) -> Result<String, TopicError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
     }
-    if let Some(m) = secrets::scan(raw_prompt) {
-        return Err(TopicError::SecretDetected {
-            rule: m.rule,
-            line: m.line,
-        });
-    }
-    if let Some(m) = secrets::scan(raw_body) {
-        return Err(TopicError::SecretDetected {
-            rule: m.rule,
-            line: m.line,
-        });
-    }
-    Ok((raw_prompt.to_string(), raw_body.to_string()))
-}
-
-pub(super) fn ensure_topic_open(
-    conn: &Connection,
-    topic: &str,
-    now: i64,
-) -> Result<(), TopicError> {
-    let existing: Option<String> = conn
-        .query_row(
-            "SELECT status FROM topics WHERE name = ?1",
-            params![topic],
-            |r| r.get(0),
-        )
-        .optional()?;
-    match existing.as_deref() {
-        Some("active") => Ok(()),
-        Some(_) => Err(TopicError::TopicClosed(topic.to_string())),
-        None => {
-            conn.execute(
-                "INSERT INTO topics (name, status, created_at, updated_at) VALUES (?1, 'active', ?2, ?2)",
-                params![topic, now],
-            )?;
-            Ok(())
+    if explicit {
+        if let Some(m) = secrets::scan(trimmed) {
+            return Err(TopicError::SecretBlocked {
+                field: field.to_string(),
+                rule: m.rule,
+                line: m.line,
+            });
         }
+        Ok(trimmed.to_string())
+    } else {
+        Ok(secrets::redact_lines(trimmed))
     }
 }
 
-pub(super) fn topic_is_open_or_create(
-    conn: &Connection,
+pub(super) fn ensure_topic_active_or_create(
+    tx: &Connection,
     topic: &str,
     now: i64,
 ) -> Result<bool, TopicError> {
-    let existing: Option<String> = conn
+    let existing: Option<String> = tx
         .query_row(
             "SELECT status FROM topics WHERE name = ?1",
             params![topic],
@@ -502,10 +479,16 @@ pub(super) fn topic_is_open_or_create(
         )
         .optional()?;
     match existing.as_deref() {
-        Some("active") => Ok(true),
+        Some("active") => {
+            tx.execute(
+                "UPDATE topics SET updated_at = ?1 WHERE name = ?2",
+                params![now, topic],
+            )?;
+            Ok(true)
+        }
         Some(_) => Ok(false),
         None => {
-            conn.execute(
+            tx.execute(
                 "INSERT INTO topics (name, status, created_at, updated_at) VALUES (?1, 'active', ?2, ?2)",
                 params![topic, now],
             )?;
@@ -522,228 +505,356 @@ pub(super) fn current_max_seq(conn: &Connection, topic: &str) -> Result<i64, rus
     )
 }
 
-pub(super) fn next_seq(conn: &Connection, topic: &str) -> Result<i64, rusqlite::Error> {
-    Ok(current_max_seq(conn, topic)? + 1)
+pub(super) fn next_seq(tx: &Connection, topic: &str) -> Result<i64, rusqlite::Error> {
+    let max = current_max_seq(tx, topic)?;
+    Ok(max + 1)
 }
 
 pub(super) struct EntryRow<'a> {
     pub(super) topic: &'a str,
     pub(super) seq: i64,
-    pub(super) author_session: &'a str,
+    pub(super) author: &'a str,
     pub(super) harness: &'a str,
     pub(super) kind: &'a str,
-    pub(super) prompt_summary: &'a str,
+    pub(super) slot_key: &'a str,
     pub(super) summary: &'a str,
-    pub(super) files: &'a [FileTouch],
-    pub(super) full_body: &'a str,
+    pub(super) files_json: &'a str,
+    pub(super) body: &'a str,
+    pub(super) event_id: &'a str,
     pub(super) now: i64,
 }
 
 pub(super) fn insert_entry_row(
-    conn: &Connection,
+    tx: &Connection,
     row: &EntryRow<'_>,
-) -> Result<(), rusqlite::Error> {
-    let files_json = serde_json::to_string(row.files).unwrap_or_else(|_| "[]".to_string());
-    let files_text = row
-        .files
-        .iter()
-        .map(|f| f.path.as_str())
-        .collect::<Vec<_>>()
-        .join(" ");
-    conn.execute(
+    index_fts: bool,
+) -> Result<i64, rusqlite::Error> {
+    tx.execute(
         "INSERT INTO topic_entries
-            (topic, seq, author_session, harness, kind, prompt_summary, summary, files_json, full_body, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            (topic, seq, author, harness, kind, slot_key, summary, files_json, body, event_id, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             row.topic,
             row.seq,
-            row.author_session,
+            row.author,
             row.harness,
             row.kind,
-            row.prompt_summary,
+            row.slot_key,
             row.summary,
-            files_json,
-            row.full_body,
+            row.files_json,
+            row.body,
+            row.event_id,
             row.now
         ],
     )?;
-    conn.execute(
-        "INSERT INTO topic_entries_fts (topic, seq, prompt_summary, summary, files_text, full_body)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            row.topic,
-            row.seq,
-            row.prompt_summary,
-            row.summary,
-            files_text,
-            row.full_body
-        ],
-    )?;
-    Ok(())
-}
-
-pub(super) struct DuplicateMerge<'a> {
-    pub(super) topic: &'a str,
-    pub(super) author_session: &'a str,
-    pub(super) cwd: &'a str,
-    pub(super) kind: &'a str,
-    pub(super) prompt_summary: &'a str,
-    pub(super) summary: &'a str,
-    pub(super) full_body: &'a str,
-    pub(super) files: &'a [FileTouch],
-    pub(super) now: i64,
-}
-
-pub(super) fn merge_recent_duplicate_tx(
-    conn: &Connection,
-    m: &DuplicateMerge<'_>,
-) -> Result<bool, rusqlite::Error> {
-    let found: Option<(i64, String, String)> = conn
-        .query_row(
-            "SELECT seq, prompt_summary, files_json FROM topic_entries
-             WHERE topic = ?1 AND author_session = ?2 AND kind = ?3 AND summary = ?4
-               AND created_at >= ?5
-             ORDER BY seq DESC
-             LIMIT 1",
+    let rowid = tx.last_insert_rowid();
+    if index_fts {
+        let files_text = serde_json::from_str::<Vec<String>>(row.files_json)
+            .map(|v| v.join(" "))
+            .unwrap_or_default();
+        tx.execute(
+            "INSERT INTO topic_entries_fts (rowid, topic, seq, slot_key, summary, body, files)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
-                m.topic,
-                m.author_session,
-                m.kind,
-                m.summary,
-                m.now - DEDUPE_WINDOW_SECS
+                rowid,
+                row.topic,
+                row.seq,
+                row.slot_key,
+                row.summary,
+                row.body,
+                files_text
             ],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
-    let Some((seq, existing_prompt, existing_files_json)) = found else {
-        return Ok(false);
-    };
-    let mut merged_files: Vec<FileTouch> =
-        serde_json::from_str(&existing_files_json).unwrap_or_default();
-    let mut files_changed = false;
-    for touch in m.files {
-        if !merged_files
-            .iter()
-            .any(|f| f.path == touch.path && f.op == touch.op)
-        {
-            merged_files.push(touch.clone());
-            upsert_file_touch_tx(
-                conn,
-                &FileTouchWrite {
-                    topic: m.topic,
-                    touch,
-                    author: m.author_session,
-                    cwd: m.cwd,
-                    seq,
-                    now: m.now,
-                },
-            )?;
-            files_changed = true;
-        }
+        )?;
     }
-    let prompt_improved = existing_prompt.trim().is_empty() && !m.prompt_summary.trim().is_empty();
-    if prompt_improved || files_changed {
-        let new_prompt = if prompt_improved {
-            m.prompt_summary
-        } else {
-            &existing_prompt
-        };
-        let new_files_json =
-            serde_json::to_string(&merged_files).unwrap_or_else(|_| "[]".to_string());
-        if prompt_improved {
-            conn.execute(
-                "UPDATE topic_entries
-                 SET prompt_summary = ?1, full_body = ?2, files_json = ?3
-                 WHERE topic = ?4 AND seq = ?5",
-                params![new_prompt, m.full_body, new_files_json, m.topic, seq],
-            )?;
-        } else {
-            conn.execute(
-                "UPDATE topic_entries SET files_json = ?1 WHERE topic = ?2 AND seq = ?3",
-                params![new_files_json, m.topic, seq],
-            )?;
-        }
-    }
-    Ok(true)
+    Ok(rowid)
 }
 
-pub(super) struct FileTouchWrite<'a> {
+pub(super) fn find_entry_by_event_id_tx(
+    tx: &Connection,
+    topic: &str,
+    author: &str,
+    event_id: &str,
+) -> Result<Option<TopicEntry>, rusqlite::Error> {
+    if event_id.is_empty() {
+        return Ok(None);
+    }
+    tx.query_row(
+        "SELECT topic, seq, author, harness, kind, slot_key, summary, files_json, created_at
+         FROM topic_entries
+         WHERE topic = ?1 AND author = ?2 AND event_id = ?3
+         LIMIT 1",
+        params![topic, author, event_id],
+        row_to_entry_compact,
+    )
+    .optional()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct FileHashResult {
+    pub(super) hash: String,
+    pub(super) state: &'static str,
+}
+
+pub(super) struct PrecomputedFileTouch<'a> {
     pub(super) topic: &'a str,
-    pub(super) touch: &'a FileTouch,
-    pub(super) author: &'a str,
-    pub(super) cwd: &'a str,
-    pub(super) seq: i64,
+    pub(super) session_id: &'a str,
+    pub(super) checkout_root: &'a str,
+    pub(super) path: &'a str,
+    pub(super) op: &'a str,
+    pub(super) hash: &'a str,
+    pub(super) state: &'a str,
     pub(super) now: i64,
 }
 
 pub(super) fn upsert_file_touch_tx(
-    conn: &Connection,
-    w: &FileTouchWrite<'_>,
+    tx: &Connection,
+    touch: &PrecomputedFileTouch<'_>,
 ) -> Result<(), rusqlite::Error> {
-    let path = w.touch.path.trim();
-    if path.is_empty() {
-        return Ok(());
+    let is_edit = touch.op == "edit";
+    if is_edit {
+        let next_ver: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(edit_version), 0) + 1 FROM topic_session_files
+             WHERE topic = ?1 AND checkout_root = ?2 AND path = ?3",
+            params![touch.topic, touch.checkout_root, touch.path],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO topic_session_files
+                (session_id, topic, checkout_root, path, last_read_at, last_edit_at, edit_version, content_hash, content_state)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8)
+             ON CONFLICT(session_id, topic, checkout_root, path) DO UPDATE SET
+                last_edit_at = excluded.last_edit_at,
+                edit_version = excluded.edit_version,
+                content_hash = excluded.content_hash,
+                content_state = excluded.content_state",
+            params![
+                touch.session_id,
+                touch.topic,
+                touch.checkout_root,
+                touch.path,
+                touch.now,
+                next_ver,
+                touch.hash,
+                touch.state
+            ],
+        )?;
+    } else {
+        tx.execute(
+            "INSERT INTO topic_session_files
+                (session_id, topic, checkout_root, path, last_read_at, last_edit_at, edit_version, content_hash, content_state)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?6, ?7)
+             ON CONFLICT(session_id, topic, checkout_root, path) DO UPDATE SET
+                last_read_at = excluded.last_read_at,
+                content_hash = excluded.content_hash,
+                content_state = excluded.content_state",
+            params![
+                touch.session_id,
+                touch.topic,
+                touch.checkout_root,
+                touch.path,
+                touch.now,
+                touch.hash,
+                touch.state
+            ],
+        )?;
     }
-    let is_edit =
-        w.touch.op.eq_ignore_ascii_case("edit") || w.touch.op.eq_ignore_ascii_case("write");
-    let op = if is_edit { "edit" } else { "read" };
-    let read_inc = i64::from(!is_edit);
-    let edit_inc = i64::from(is_edit);
-    let sha = hash_workspace_file(w.cwd, path);
-    conn.execute(
-        "INSERT INTO topic_files
-            (topic, path, read_count, edit_count, last_op, last_author, last_seq, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-         ON CONFLICT(topic, path) DO UPDATE SET
-            read_count = topic_files.read_count + excluded.read_count,
-            edit_count = topic_files.edit_count + excluded.edit_count,
-            last_op = excluded.last_op,
-            last_author = excluded.last_author,
-            last_seq = excluded.last_seq,
-            updated_at = excluded.updated_at",
-        params![
-            w.topic, path, read_inc, edit_inc, op, w.author, w.seq, w.now
-        ],
-    )?;
-    conn.execute(
-        "INSERT INTO topic_session_files (topic, session_id, path, op, updated_at, content_sha256)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT(topic, session_id, path) DO UPDATE SET
-            op = CASE WHEN topic_session_files.op = 'edit' OR excluded.op = 'edit' THEN 'edit' ELSE 'read' END,
-            updated_at = excluded.updated_at,
-            content_sha256 = CASE WHEN excluded.content_sha256 != '' THEN excluded.content_sha256 ELSE topic_session_files.content_sha256 END",
-        params![w.topic, w.author, path, op, w.now, sha],
-    )?;
     Ok(())
 }
 
-pub(super) fn hash_workspace_file(cwd: &str, rel_path: &str) -> String {
-    let cwd_trimmed = cwd.trim();
-    if cwd_trimmed.is_empty() || rel_path.trim().is_empty() {
-        return String::new();
+pub(super) fn hash_workspace_file(checkout_root: &str, rel_path: &str) -> FileHashResult {
+    if checkout_root.is_empty() || rel_path.is_empty() {
+        return FileHashResult {
+            hash: String::new(),
+            state: "unreadable",
+        };
     }
-    let cwd_path = Path::new(cwd_trimmed);
-    let root = detect_git_root(cwd_path).unwrap_or_else(|| cwd_path.to_path_buf());
-    let Ok(canon_root) = fs::canonicalize(&root) else {
-        return String::new();
-    };
-    let Ok(canon_candidate) = fs::canonicalize(root.join(rel_path)) else {
-        return String::new();
-    };
-    if !canon_candidate.starts_with(&canon_root) {
-        return String::new();
+    let root = Path::new(checkout_root);
+    let rel = Path::new(rel_path);
+    if rel.is_absolute() {
+        return FileHashResult {
+            hash: String::new(),
+            state: "unreadable",
+        };
     }
-    let Ok(meta) = fs::metadata(&canon_candidate) else {
-        return String::new();
-    };
-    if !meta.is_file() || meta.len() > MAX_HASH_FILE_BYTES {
-        return String::new();
+    let mut components = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => components.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return FileHashResult {
+                    hash: String::new(),
+                    state: "unreadable",
+                };
+            }
+        }
     }
-    let Ok(bytes) = fs::read(&canon_candidate) else {
-        return String::new();
+    if components.is_empty() {
+        return FileHashResult {
+            hash: String::new(),
+            state: "unreadable",
+        };
+    }
+
+    #[cfg(unix)]
+    {
+        hash_workspace_file_unix(root, &components)
+    }
+    #[cfg(not(unix))]
+    {
+        hash_workspace_file_fallback(root, rel)
+    }
+}
+
+#[cfg(unix)]
+fn hash_workspace_file_unix(root: &Path, components: &[&std::ffi::OsStr]) -> FileHashResult {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    use rustix::io::Errno;
+
+    let Ok(mut dir_fd) = open(
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return FileHashResult {
+            hash: String::new(),
+            state: "unreadable",
+        };
     };
-    let digest = Sha256::digest(&bytes);
-    hex::encode(digest)
+
+    let Some((last, parents)) = components.split_last() else {
+        return FileHashResult {
+            hash: String::new(),
+            state: "unreadable",
+        };
+    };
+
+    for seg in parents {
+        match openat(
+            &dir_fd,
+            *seg,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(next_fd) => dir_fd = next_fd,
+            Err(Errno::NOENT | Errno::NOTDIR) => {
+                return FileHashResult {
+                    hash: String::new(),
+                    state: "missing",
+                };
+            }
+            Err(_) => {
+                return FileHashResult {
+                    hash: String::new(),
+                    state: "unreadable",
+                };
+            }
+        }
+    }
+
+    let file_fd = match openat(
+        &dir_fd,
+        *last,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT | Errno::NOTDIR) => {
+            return FileHashResult {
+                hash: String::new(),
+                state: "missing",
+            };
+        }
+        Err(_) => {
+            return FileHashResult {
+                hash: String::new(),
+                state: "unreadable",
+            };
+        }
+    };
+
+    let file = fs::File::from(file_fd);
+    hash_opened_file(file)
+}
+
+#[cfg(not(unix))]
+fn hash_workspace_file_fallback(root: &Path, rel: &Path) -> FileHashResult {
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return FileHashResult {
+            hash: String::new(),
+            state: "unreadable",
+        };
+    };
+    let joined = canon_root.join(rel);
+    if !joined.exists() {
+        return FileHashResult {
+            hash: String::new(),
+            state: "missing",
+        };
+    }
+    let Ok(canon_target) = fs::canonicalize(&joined) else {
+        return FileHashResult {
+            hash: String::new(),
+            state: "unreadable",
+        };
+    };
+    if !canon_target.starts_with(&canon_root) {
+        return FileHashResult {
+            hash: String::new(),
+            state: "unreadable",
+        };
+    }
+    let Ok(file) = fs::File::open(&canon_target) else {
+        return FileHashResult {
+            hash: String::new(),
+            state: "unreadable",
+        };
+    };
+    hash_opened_file(file)
+}
+
+fn hash_opened_file(file: fs::File) -> FileHashResult {
+    let Ok(meta) = file.metadata() else {
+        return FileHashResult {
+            hash: String::new(),
+            state: "unreadable",
+        };
+    };
+    if !meta.is_file() {
+        return FileHashResult {
+            hash: String::new(),
+            state: "unreadable",
+        };
+    }
+    let mut reader = file.take(MAX_HASH_FILE_BYTES + 1);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    let mut total: u64 = 0;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n as u64;
+                if total > MAX_HASH_FILE_BYTES {
+                    return FileHashResult {
+                        hash: String::new(),
+                        state: "oversized",
+                    };
+                }
+                hasher.update(&buf[..n]);
+            }
+            Err(_) => {
+                return FileHashResult {
+                    hash: String::new(),
+                    state: "unreadable",
+                };
+            }
+        }
+    }
+    FileHashResult {
+        hash: hex::encode(hasher.finalize()),
+        state: "ok",
+    }
 }
 
 pub(super) struct SessionTouch<'a> {
@@ -751,70 +862,26 @@ pub(super) struct SessionTouch<'a> {
     pub(super) topic: &'a str,
     pub(super) harness: &'a str,
     pub(super) cwd: &'a str,
-    pub(super) seen_seq: Option<i64>,
-    pub(super) activity: Option<&'a str>,
+    pub(super) branch: &'a str,
+    pub(super) activity: &'a str,
     pub(super) now: i64,
 }
 
 pub(super) fn touch_session_tx(
-    conn: &Connection,
+    tx: &Connection,
     touch: &SessionTouch<'_>,
 ) -> Result<(), rusqlite::Error> {
     if is_transport_caller(touch.session_id, touch.harness) {
         return Ok(());
     }
-    let existing: Option<(i64, i64)> = conn
-        .query_row(
-            "SELECT last_seen_seq, bootstrapped FROM topic_sessions
-             WHERE session_id = ?1 AND topic = ?2",
-            params![touch.session_id, touch.topic],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let (cur_seq, cur_boot) = existing.unwrap_or((0, 0));
-    let (seq_val, boot_val) = match touch.seen_seq {
-        Some(published_seq) if cur_boot == 1 => {
-            let unseen_between: i64 = conn.query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM topic_entries
-                    WHERE topic = ?1 AND seq > ?2 AND seq < ?3 AND author_session != ?4
-                )",
-                params![touch.topic, cur_seq, published_seq, touch.session_id],
-                |r| r.get(0),
-            )?;
-            if unseen_between == 0 {
-                (published_seq, 1)
-            } else {
-                (cur_seq, 1)
-            }
-        }
-        Some(published_seq) => {
-            let prior_sibling: i64 = conn.query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM topic_entries
-                    WHERE topic = ?1 AND seq < ?2 AND author_session != ?3
-                )",
-                params![touch.topic, published_seq, touch.session_id],
-                |r| r.get(0),
-            )?;
-            if prior_sibling == 0 {
-                (published_seq, 1)
-            } else {
-                (cur_seq, 0)
-            }
-        }
-        None => (cur_seq, cur_boot),
-    };
-    let act_val = touch.activity.unwrap_or("");
-    conn.execute(
+    tx.execute(
         "INSERT INTO topic_sessions
-            (session_id, topic, harness, cwd, last_seen_seq, bootstrapped, last_activity, last_active_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            (session_id, topic, harness, cwd, branch, last_seen_seq, bootstrapped, last_activity, last_active_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?6, ?7)
          ON CONFLICT(session_id, topic) DO UPDATE SET
             harness = excluded.harness,
             cwd = CASE WHEN excluded.cwd != '' THEN excluded.cwd ELSE topic_sessions.cwd END,
-            last_seen_seq = MAX(topic_sessions.last_seen_seq, excluded.last_seen_seq),
-            bootstrapped = MAX(topic_sessions.bootstrapped, excluded.bootstrapped),
+            branch = CASE WHEN excluded.branch != '' THEN excluded.branch ELSE topic_sessions.branch END,
             last_activity = CASE WHEN excluded.last_activity != '' THEN excluded.last_activity ELSE topic_sessions.last_activity END,
             last_active_at = excluded.last_active_at",
         params![
@@ -822,9 +889,8 @@ pub(super) fn touch_session_tx(
             touch.topic,
             touch.harness,
             touch.cwd,
-            seq_val,
-            boot_val,
-            act_val,
+            touch.branch,
+            touch.activity,
             touch.now
         ],
     )?;
@@ -832,10 +898,17 @@ pub(super) fn touch_session_tx(
 }
 
 pub(super) fn is_transport_caller(session_id: &str, harness: &str) -> bool {
-    matches!(harness, "mcp" | "cli") && matches!(session_id, "stdio" | "cli" | "")
+    session_id.is_empty()
+        || session_id == "cli"
+        || harness == "cli"
+        || session_id.starts_with("mcp:")
+        || harness == "mcp"
 }
 
 pub(super) fn row_to_state_slot(r: &rusqlite::Row<'_>) -> Result<StateSlot, rusqlite::Error> {
+    let challenge: String = r.get(11)?;
+    let challenge_status: String = r.get(12)?;
+    let challenge_seq: i64 = r.get(15)?;
     Ok(StateSlot {
         topic: r.get(0)?,
         slot_key: r.get(1)?,
@@ -848,11 +921,12 @@ pub(super) fn row_to_state_slot(r: &rusqlite::Row<'_>) -> Result<StateSlot, rusq
         prev_seq: r.get(8)?,
         authority: r.get(9)?,
         reason: r.get(10)?,
-        challenge: r.get(11)?,
-        challenge_author: r.get(12)?,
-        challenge_reason: r.get(13)?,
-        challenge_seq: r.get(14)?,
-        challenged: false,
+        challenged: challenge_seq > 0,
+        challenge,
+        challenge_status,
+        challenge_author: r.get(13)?,
+        challenge_reason: r.get(14)?,
+        challenge_seq,
     })
 }
 
@@ -862,8 +936,7 @@ pub(super) fn load_single_state_slot_tx(
     slot_key: &str,
 ) -> Result<Option<StateSlot>, rusqlite::Error> {
     conn.query_row(
-        "SELECT topic, slot_key, kind, value, status, author, updated_seq, updated_at, prev_seq,
-                authority, reason, challenge, challenge_author, challenge_reason, challenge_seq
+        "SELECT topic, slot_key, kind, value, status, author, updated_seq, updated_at, prev_seq, authority, reason, challenge, challenge_status, challenge_author, challenge_reason, challenge_seq
          FROM topic_state
          WHERE topic = ?1 AND slot_key = ?2",
         params![topic, slot_key],
@@ -877,53 +950,20 @@ pub(super) fn load_active_state_tx(
     topic: &str,
 ) -> Result<Vec<StateSlot>, rusqlite::Error> {
     let mut stmt = conn.prepare(
-        "SELECT topic, slot_key, kind, value, status, author, updated_seq, updated_at, prev_seq,
-                authority, reason, challenge, challenge_author, challenge_reason, challenge_seq
+        "SELECT topic, slot_key, kind, value, status, author, updated_seq, updated_at, prev_seq, authority, reason, challenge, challenge_status, challenge_author, challenge_reason, challenge_seq
          FROM topic_state
-         WHERE topic = ?1 AND status = 'active'
+         WHERE topic = ?1 AND (status = 'active' OR challenge_seq > 0)
          ORDER BY updated_seq DESC",
     )?;
-    let mut state = Vec::new();
-    for item in stmt.query_map(params![topic], row_to_state_slot)? {
-        state.push(item?);
-    }
-    state.sort_by(|a, b| {
+    let mut slots: Vec<StateSlot> = stmt
+        .query_map(params![topic], row_to_state_slot)?
+        .collect::<Result<Vec<_>, _>>()?;
+    slots.sort_by(|a, b| {
         slot_kind_priority(&a.kind)
             .cmp(&slot_kind_priority(&b.kind))
             .then_with(|| b.updated_seq.cmp(&a.updated_seq))
     });
-    Ok(state)
-}
-
-pub(super) fn load_hot_files_tx(
-    conn: &Connection,
-    topic: &str,
-) -> Result<Vec<HotFile>, rusqlite::Error> {
-    let mut stmt = conn.prepare(
-        "SELECT path, read_count, edit_count, last_op, last_author, last_seq, updated_at
-         FROM topic_files
-         WHERE topic = ?1
-         ORDER BY edit_count DESC, read_count DESC, updated_at DESC
-         LIMIT ?2",
-    )?;
-    let mut hot_files = Vec::new();
-    for item in stmt.query_map(
-        params![topic, i64::try_from(DEFAULT_HOT_FILES).unwrap_or(10)],
-        |r| {
-            Ok(HotFile {
-                path: r.get(0)?,
-                read_count: r.get(1)?,
-                edit_count: r.get(2)?,
-                last_op: r.get(3)?,
-                last_author: r.get(4)?,
-                last_seq: r.get(5)?,
-                updated_at: r.get(6)?,
-            })
-        },
-    )? {
-        hot_files.push(item?);
-    }
-    Ok(hot_files)
+    Ok(slots)
 }
 
 pub(super) fn load_active_siblings_tx(
@@ -934,166 +974,159 @@ pub(super) fn load_active_siblings_tx(
 ) -> Result<Vec<SessionPresence>, rusqlite::Error> {
     let cutoff = now - ACTIVE_SIBLING_WINDOW_SECS;
     let mut stmt = conn.prepare(
-        "SELECT session_id, harness, cwd, last_seen_seq, last_activity, last_active_at
+        "SELECT session_id, harness, cwd, branch, last_seen_seq, last_activity, last_active_at
          FROM topic_sessions
-         WHERE topic = ?1
-           AND session_id != ?2
-           AND harness NOT IN ('mcp', 'cli')
-           AND last_active_at >= ?3
+         WHERE topic = ?1 AND session_id != ?2 AND last_active_at >= ?3
          ORDER BY last_active_at DESC
-         LIMIT 6",
+         LIMIT 12",
     )?;
-    let mut active_siblings = Vec::new();
-    for item in stmt.query_map(params![topic, exclude_session, cutoff], |r| {
-        Ok(SessionPresence {
-            session_id: r.get(0)?,
-            harness: r.get(1)?,
-            cwd: r.get(2)?,
-            last_seen_seq: r.get(3)?,
-            last_activity: r.get(4)?,
-            last_active_at: r.get(5)?,
-            active_edits: Vec::new(),
-            active_reads: Vec::new(),
-        })
-    })? {
-        let mut sibling = item?;
-        let (edits, reads) = load_session_files_tx(conn, topic, &sibling.session_id, cutoff)?;
-        sibling.active_edits = edits;
-        sibling.active_reads = reads;
-        active_siblings.push(sibling);
+    let rows = stmt
+        .query_map(params![topic, exclude_session, cutoff], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for (session_id, harness, cwd, branch, last_seen_seq, last_activity, last_active_at) in rows {
+        let (edited_files, read_files) = load_session_files_tx(conn, topic, &session_id)?;
+        out.push(SessionPresence {
+            session_id,
+            harness,
+            cwd,
+            branch,
+            last_seen_seq,
+            last_activity,
+            last_active_at,
+            edited_files,
+            read_files,
+        });
     }
-    Ok(active_siblings)
+    Ok(out)
 }
 
 fn load_session_files_tx(
     conn: &Connection,
     topic: &str,
     session_id: &str,
-    cutoff: i64,
 ) -> Result<(Vec<String>, Vec<String>), rusqlite::Error> {
     let mut stmt = conn.prepare(
-        "SELECT path, op FROM topic_session_files
-         WHERE topic = ?1 AND session_id = ?2 AND updated_at >= ?3
-         ORDER BY updated_at DESC
-         LIMIT 6",
+        "SELECT path, last_edit_at, last_read_at FROM topic_session_files
+         WHERE topic = ?1 AND session_id = ?2
+         ORDER BY MAX(last_edit_at, last_read_at) DESC
+         LIMIT 10",
     )?;
-    let mut edits = Vec::new();
-    let mut reads = Vec::new();
-    for item in stmt.query_map(params![topic, session_id, cutoff], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-    })? {
-        let (path, op) = item?;
-        if op == "edit" {
-            edits.push(path);
-        } else {
-            reads.push(path);
+    let rows = stmt
+        .query_map(params![topic, session_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut edited = Vec::new();
+    let mut read = Vec::new();
+    for (path, last_edit_at, last_read_at) in rows {
+        if last_edit_at > 0 && last_edit_at >= last_read_at {
+            if edited.len() < 4 {
+                edited.push(path);
+            }
+        } else if last_edit_at > 0 {
+            if edited.len() < 4 {
+                edited.push(path.clone());
+            }
+            if read.len() < 6 {
+                read.push(path);
+            }
+        } else if read.len() < 6 {
+            read.push(path);
         }
     }
-    Ok((edits, reads))
+    Ok((edited, read))
 }
 
 pub(super) fn load_recent_turns_tx(
     conn: &Connection,
     topic: &str,
-    exclude_session: &str,
+    limit: usize,
 ) -> Result<Vec<TopicEntry>, rusqlite::Error> {
+    let cap = i64::try_from(limit.clamp(1, DEFAULT_RECENT_TURNS * 4)).unwrap_or(5);
     let mut stmt = conn.prepare(
-        "SELECT topic, seq, author_session, harness, kind, prompt_summary, summary, files_json, full_body, created_at
+        "SELECT topic, seq, author, harness, kind, slot_key, summary, files_json, created_at
          FROM topic_entries
-         WHERE topic = ?1 AND kind != 'state' AND (?2 = '' OR author_session != ?2)
+         WHERE topic = ?1 AND kind IN ('turn', 'note')
          ORDER BY seq DESC
-         LIMIT ?3",
+         LIMIT ?2",
     )?;
-    let mut recent = Vec::new();
-    for item in stmt.query_map(
-        params![
-            topic,
-            exclude_session,
-            i64::try_from(DEFAULT_RECENT_TURNS).unwrap_or(3)
-        ],
+    let mut rows = stmt
+        .query_map(params![topic, cap], row_to_entry_compact)?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.reverse();
+    Ok(rows)
+}
+
+pub(super) fn load_unseen_entries_tx(
+    conn: &Connection,
+    topic: &str,
+    last_seen_seq: i64,
+    exclude_session: &str,
+    limit: usize,
+) -> Result<Vec<TopicEntry>, rusqlite::Error> {
+    let cap = i64::try_from(limit.max(1)).unwrap_or(16);
+    let mut stmt = conn.prepare(
+        "SELECT topic, seq, author, harness, kind, slot_key, summary, files_json, created_at
+         FROM topic_entries
+         WHERE topic = ?1 AND seq > ?2 AND author != ?3
+         ORDER BY seq ASC
+         LIMIT ?4",
+    )?;
+    stmt.query_map(
+        params![topic, last_seen_seq, exclude_session, cap],
         row_to_entry_compact,
-    )? {
-        recent.push(item?);
-    }
-    recent.reverse();
-    Ok(recent)
+    )?
+    .collect::<Result<Vec<_>, _>>()
 }
 
 pub(super) fn load_unseen_state_keys_tx(
     conn: &Connection,
     topic: &str,
     last_seen_seq: i64,
-    self_session: &str,
+    exclude_session: &str,
 ) -> Result<Vec<String>, rusqlite::Error> {
     let mut stmt = conn.prepare(
-        "SELECT DISTINCT prompt_summary
+        "SELECT DISTINCT slot_key
          FROM topic_entries
-         WHERE topic = ?1 AND kind = 'state' AND seq > ?2 AND author_session != ?3
+         WHERE topic = ?1 AND seq > ?2 AND kind IN ('state', 'challenge')
+           AND slot_key != '' AND author != ?3
          ORDER BY seq ASC",
     )?;
-    let rows = stmt.query_map(params![topic, last_seen_seq, self_session], |r| r.get(0))?;
-    let mut out = Vec::new();
-    for item in rows {
-        out.push(item?);
-    }
-    Ok(out)
-}
-
-pub(super) fn load_unseen_recent_turns_tx(
-    conn: &Connection,
-    topic: &str,
-    last_seen_seq: i64,
-    self_session: &str,
-    limit: usize,
-) -> Result<(usize, Vec<TopicEntry>), rusqlite::Error> {
-    let total: i64 = conn.query_row(
-        "SELECT COUNT(*)
-         FROM topic_entries
-         WHERE topic = ?1 AND kind != 'state' AND seq > ?2 AND author_session != ?3",
-        params![topic, last_seen_seq, self_session],
-        |r| r.get(0),
-    )?;
-    let mut stmt = conn.prepare(
-        "SELECT topic, seq, author_session, harness, kind, prompt_summary, summary, files_json, full_body, created_at
-         FROM topic_entries
-         WHERE topic = ?1 AND kind != 'state' AND seq > ?2 AND author_session != ?3
-         ORDER BY seq DESC
-         LIMIT ?4",
-    )?;
-    let rows = stmt.query_map(
-        params![
-            topic,
-            last_seen_seq,
-            self_session,
-            i64::try_from(limit).unwrap_or(4)
-        ],
-        row_to_entry_compact,
-    )?;
-    let mut out = Vec::new();
-    for item in rows {
-        out.push(item?);
-    }
-    out.reverse();
-    Ok((usize::try_from(total.max(0)).unwrap_or(0), out))
+    stmt.query_map(params![topic, last_seen_seq, exclude_session], |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()
 }
 
 pub(super) fn search_entries_tx(
     conn: &Connection,
     topic: Option<&str>,
     query: &str,
-    exclude_seqs: &HashSet<i64>,
-    turns_only: bool,
     limit: usize,
-) -> Result<Vec<TopicSearchHit>, TopicError> {
+) -> Result<Vec<TopicSearchHit>, rusqlite::Error> {
     let tokens = extract_query_tokens(query);
     if tokens.is_empty() {
         return Ok(Vec::new());
     }
-    let and_q = build_fts_query(&tokens, " AND ");
-    let mut hits = run_topic_fts(conn, topic, &and_q, exclude_seqs, turns_only, limit)?;
+    let strict_q = build_fts_query(&tokens, " AND ");
+    let mut hits = run_topic_fts(conn, topic, &strict_q, limit)?;
     if hits.is_empty() && tokens.len() > 1 {
-        let or_q = build_fts_query(&tokens, " OR ");
-        hits = run_topic_fts(conn, topic, &or_q, exclude_seqs, turns_only, limit)?;
+        let relaxed_q = build_fts_query(&tokens, " OR ");
+        hits = run_topic_fts(conn, topic, &relaxed_q, limit)?;
     }
     Ok(hits)
 }
@@ -1102,119 +1135,93 @@ fn run_topic_fts(
     conn: &Connection,
     topic: Option<&str>,
     fts_query: &str,
-    exclude_seqs: &HashSet<i64>,
-    turns_only: bool,
     limit: usize,
 ) -> Result<Vec<TopicSearchHit>, rusqlite::Error> {
-    let fetch_limit = i64::try_from(limit.saturating_add(exclude_seqs.len()).max(1)).unwrap_or(25);
-    let sql =
-        "SELECT e.topic, e.seq, e.author_session, e.harness, e.kind, e.prompt_summary, e.summary,
-                      snippet(topic_entries_fts, 5, '', '', '...', 32) AS snip,
-                      e.created_at
-               FROM topic_entries_fts
-               JOIN topic_entries e
-                 ON e.topic = topic_entries_fts.topic AND e.seq = topic_entries_fts.seq
-               WHERE topic_entries_fts MATCH ?1
-                 AND (?2 IS NULL OR e.topic = ?2)
-                 AND (?3 = 0 OR e.kind != 'state')
-               ORDER BY bm25(topic_entries_fts, 0.0, 0.0, 4.0, 6.0, 5.0, 1.0) ASC, e.seq DESC
-               LIMIT ?4";
-    let mut stmt = conn.prepare(sql)?;
-    let turns_flag = i64::from(turns_only);
-    let rows = stmt.query_map(params![fts_query, topic, turns_flag, fetch_limit], |r| {
+    let cap = i64::try_from(limit.clamp(1, 25)).unwrap_or(10);
+    let mut stmt = conn.prepare(
+        "SELECT f.topic, f.seq, e.author, e.kind, e.summary,
+                snippet(topic_entries_fts, 4, '[', ']', '...', 18),
+                e.created_at
+         FROM topic_entries_fts f
+         JOIN topic_entries e ON e.id = f.rowid
+         WHERE topic_entries_fts MATCH ?1 AND (?2 IS NULL OR f.topic = ?2)
+         ORDER BY bm25(topic_entries_fts, 0.0, 0.0, 4.0, 3.0, 1.0, 2.0) ASC, f.seq DESC
+         LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(params![fts_query, topic, cap], |r| {
         Ok(TopicSearchHit {
             topic: r.get(0)?,
             seq: r.get(1)?,
-            author_session: r.get(2)?,
-            harness: r.get(3)?,
-            kind: r.get(4)?,
-            prompt_summary: r.get(5)?,
-            summary: r.get(6)?,
-            snippet: r.get(7)?,
-            created_at: r.get(8)?,
+            author: r.get(2)?,
+            kind: r.get(3)?,
+            summary: r.get(4)?,
+            snippet: r.get(5)?,
+            created_at: r.get(6)?,
         })
     })?;
-    let mut out = Vec::new();
-    for item in rows {
-        let hit = item?;
-        if exclude_seqs.contains(&hit.seq) {
-            continue;
-        }
-        out.push(hit);
-        if out.len() >= limit {
-            break;
-        }
-    }
-    Ok(out)
+    rows.collect()
 }
 
 fn extract_query_tokens(query: &str) -> Vec<String> {
-    let all: Vec<String> = query
-        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-        .map(str::to_lowercase)
-        .filter(|tok| tok.len() >= 2)
-        .collect();
-    let filtered: Vec<String> = all
-        .iter()
-        .filter(|tok| !STOPWORDS.contains(&tok.as_str()))
-        .cloned()
-        .collect();
-    let chosen = if filtered.is_empty() { all } else { filtered };
-    let mut deduped = Vec::new();
-    for tok in chosen {
-        if !deduped.contains(&tok) {
-            deduped.push(tok);
-            if deduped.len() >= 8 {
+    let mut seen = Vec::new();
+    for raw in query.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+        let tok = raw.to_ascii_lowercase();
+        if tok.len() < 3 || STOPWORDS.contains(&tok.as_str()) {
+            continue;
+        }
+        if !seen.contains(&tok) {
+            seen.push(tok);
+            if seen.len() >= 6 {
                 break;
             }
         }
     }
-    deduped
+    seen
 }
 
 fn build_fts_query(tokens: &[String], op: &str) -> String {
     tokens
         .iter()
-        .map(|tok| format!("\"{}\"*", tok.replace('"', "")))
+        .map(|t| format!("\"{}\"*", t.replace('"', "")))
         .collect::<Vec<_>>()
         .join(op)
 }
 
 pub(super) fn row_to_entry_compact(row: &rusqlite::Row<'_>) -> Result<TopicEntry, rusqlite::Error> {
     let files_json: String = row.get(7)?;
-    let files = serde_json::from_str(&files_json).unwrap_or_default();
+    let files = serde_json::from_str::<Vec<String>>(&files_json).unwrap_or_default();
     Ok(TopicEntry {
         topic: row.get(0)?,
         seq: row.get(1)?,
-        author_session: row.get(2)?,
+        author: row.get(2)?,
         harness: row.get(3)?,
         kind: row.get(4)?,
-        prompt_summary: row.get(5)?,
+        slot_key: row.get(5)?,
         summary: row.get(6)?,
         files,
-        full_body: None,
-        created_at: row.get(9)?,
+        body: None,
+        created_at: row.get(8)?,
     })
 }
 
 pub(super) fn row_to_entry_full(row: &rusqlite::Row<'_>) -> Result<TopicEntry, rusqlite::Error> {
     let mut entry = row_to_entry_compact(row)?;
-    let full: String = row.get(8)?;
-    entry.full_body = Some(full);
+    entry.body = Some(row.get(9)?);
     Ok(entry)
 }
 
 pub(super) fn row_to_binding(row: &rusqlite::Row<'_>) -> Result<TopicBinding, rusqlite::Error> {
     let mode_str: String = row.get(2)?;
     Ok(TopicBinding {
-        dir_path: row.get(0)?,
+        dir: row.get(0)?,
         topic: row.get(1)?,
         mode: SubscriptionMode::parse(&mode_str),
+        created_at: row.get(3)?,
     })
 }
 
 pub(super) fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
 }
