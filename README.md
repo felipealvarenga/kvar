@@ -18,14 +18,32 @@ When you run 2–6 coding terminals on the same repository (or related repos) ac
 
 ---
 
-## Quick Start (30 seconds)
+## Quick Start (10 seconds)
+
+### Prebuilt binary (macOS & Linux — no Rust needed)
 
 ```bash
-git clone https://github.com/felipealvarenga/kvar.git
-cargo install --path kvar
+curl -fsSL https://raw.githubusercontent.com/felipealvarenga/kvar/main/install.sh | sh -s -- --connect
+```
+
+Or install without auto-connecting first:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/felipealvarenga/kvar/main/install.sh | sh
 kvar connect
 kvar doctor
 ```
+
+<details>
+<summary>Install from source (requires Rust 1.89+)</summary>
+
+```bash
+cargo install --git https://github.com/felipealvarenga/kvar
+kvar connect
+kvar doctor
+```
+
+</details>
 
 `kvar connect` wires both **stdio MCP** and **lifecycle hooks** for every detected local harness (preserving existing configs, symlinks, hook groups, and MCP servers). Pass an explicit target such as `kvar connect codex` to configure a specific harness.
 
