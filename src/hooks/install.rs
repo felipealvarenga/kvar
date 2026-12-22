@@ -1001,19 +1001,15 @@ export default Plugin.define({
         prompt: rawText,
       });
       const extra = asString(res.additionalContext).trim();
-      if (!extra) return;
-      return {
-        prompt: {
-          ...event.prompt,
-          text: `<kvar-context>\n${extra}\n</kvar-context>\n\n${rawText}`,
-        },
-      };
+      if (!extra || !event.prompt) return;
+      event.prompt.text = `<kvar-context>\n${extra}\n</kvar-context>\n\n${rawText}`;
     });
 
-    const preToolReg = await ctx.tool.hook("before", (event) => {
+    const preToolReg = await ctx.tool.hook("execute.before", (event) => {
       const toolName = asString(event.tool).toLowerCase();
-      const args = (event.args ?? {}) as Record<string, unknown>;
-      const isCommit = toolName === "bash" && /\bgit\b[\s\S]*\bcommit\b/.test(asString(args.command));
+      const args = (event.input ?? {}) as Record<string, unknown>;
+      const isCommit =
+        ["shell", "bash"].includes(toolName) && /\bgit\b[\s\S]*\bcommit\b/.test(asString(args.command));
       if (!isCommit && !["edit", "write", "patch", "apply_patch"].includes(toolName)) return;
       const res = callKvar("pre-tool", {
         session_id: event.sessionID,
@@ -1022,14 +1018,13 @@ export default Plugin.define({
         args,
       });
       if (res.block === true) {
-        const reason = asString(res.reason) || "kvar pre-tool guard triggered";
-        return { error: reason };
+        throw new Error(asString(res.reason) || "kvar pre-tool guard triggered");
       }
     });
 
-    const toolReg = await ctx.tool.hook("after", (event) => {
+    const toolReg = await ctx.tool.hook("execute.after", (event) => {
       const toolName = asString(event.tool).toLowerCase();
-      const args = (event.args ?? {}) as Record<string, unknown>;
+      const args = (event.input ?? {}) as Record<string, unknown>;
       if (!["read", "edit", "write", "patch", "apply_patch"].includes(toolName)) return;
       const res = callKvar("post-tool", {
         session_id: event.sessionID,

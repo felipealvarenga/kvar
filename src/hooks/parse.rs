@@ -74,7 +74,7 @@ pub(super) fn extract_tool_file_touches(
         }
     }
     if op == "edit" {
-        for patch_key in ["patchText", "patch", "diff"] {
+        for patch_key in ["patchText", "patch", "diff", "command"] {
             if let Some(patch_str) = args_obj.get(patch_key).and_then(Value::as_str) {
                 for rel in extract_patch_paths(patch_str, cwd) {
                     out.push(FileTouch {
@@ -468,7 +468,103 @@ fn dedupe_file_touches(touches: Vec<FileTouch>) -> Vec<FileTouch> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_git_commit_command;
+    use serde_json::{Value, json};
+
+    use super::{extract_tool_file_touches, is_git_commit_command, is_git_commit_tool_call};
+    use crate::hooks::Harness;
+
+    fn shell_payload(harness: Harness, command: &str) -> Value {
+        match harness {
+            Harness::Claude => json!({
+                "session_id": "s",
+                "cwd": "/repo",
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": { "command": command, "description": "run" }
+            }),
+            Harness::Codex => json!({
+                "session_id": "s",
+                "turn_id": "t",
+                "cwd": "/repo",
+                "hook_event_name": "PreToolUse",
+                "model": "gpt-5",
+                "permission_mode": "default",
+                "tool_name": "Bash",
+                "tool_use_id": "call_1",
+                "tool_input": { "command": command }
+            }),
+            Harness::Agy => json!({
+                "conversationId": "c",
+                "workspacePaths": ["/repo"],
+                "cwd": "/repo",
+                "hookEventName": "PreToolUse",
+                "stepIdx": 3,
+                "toolCall": {
+                    "id": "toolu_01",
+                    "name": "run_command",
+                    "args": { "CommandLine": command }
+                }
+            }),
+            Harness::Opencode => json!({
+                "session_id": "s",
+                "cwd": "/repo",
+                "tool": "shell",
+                "args": { "command": command }
+            }),
+        }
+    }
+
+    #[test]
+    fn shell_tool_commit_is_detected_in_every_harness_payload_shape() {
+        for harness in Harness::all() {
+            assert!(
+                is_git_commit_tool_call(
+                    harness,
+                    &shell_payload(harness, "git add -A && git commit -m 'fix: rounding'")
+                ),
+                "{} commit must be detected",
+                harness.as_str()
+            );
+            assert!(
+                !is_git_commit_tool_call(
+                    harness,
+                    &shell_payload(harness, "git status && cargo test")
+                ),
+                "{} non-commit must be ignored",
+                harness.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn edit_tools_are_never_treated_as_commits() {
+        let codex_patch = json!({
+            "tool_name": "apply_patch",
+            "tool_input": { "command": "*** Begin Patch\n*** Update File: notes.md\n@@\n+git commit -m wip\n*** End Patch" }
+        });
+        assert!(!is_git_commit_tool_call(Harness::Codex, &codex_patch));
+        let agy_write = json!({
+            "toolCall": {
+                "name": "write_to_file",
+                "args": { "TargetFile": "/repo/a.sh", "CommandLine": "git commit -m wip" }
+            }
+        });
+        assert!(!is_git_commit_tool_call(Harness::Agy, &agy_write));
+    }
+
+    #[test]
+    fn codex_apply_patch_command_field_yields_edited_paths() {
+        let payload = json!({
+            "tool_name": "apply_patch",
+            "tool_input": { "command": "*** Begin Patch\n*** Update File: src/refunds.rs\n@@\n-a\n+b\n*** Add File: src/fx.rs\n+c\n*** End Patch" }
+        });
+        let touches = extract_tool_file_touches(Harness::Codex, &payload, "");
+        let paths: Vec<(&str, &str)> = touches
+            .iter()
+            .map(|t| (t.path.as_str(), t.op.as_str()))
+            .collect();
+        assert_eq!(paths, [("src/refunds.rs", "edit"), ("src/fx.rs", "edit")]);
+    }
 
     #[test]
     fn git_commit_detection_matches_real_commits_only() {

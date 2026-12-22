@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::thread;
@@ -1117,5 +1117,452 @@ fn pre_commit_guard_fails_open_on_broken_store_and_malformed_payload()
         &json!({ "session_id": "session-b", "cwd": cwd, "tool_name": "Bash", "tool_input": "git commit" }),
     )?;
     assert_silent(&malformed, "malformed tool_input");
+    Ok(())
+}
+
+fn mcp_context_set(
+    state_dir: &Path,
+    repo: &Path,
+    session: &str,
+    value: &str,
+    reason: Option<&str>,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kvar"))
+        .arg("--state")
+        .arg(state_dir)
+        .arg("mcp")
+        .current_dir(repo)
+        .env("KVAR_SESSION_ID", session)
+        .env_remove("KVAR_TOPICS")
+        .env_remove("KVAR_STATE")
+        .env_remove("KVAR_READ_ONLY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdin = child.stdin.take().ok_or("missing mcp stdin")?;
+    let stdout = child.stdout.take().ok_or("missing mcp stdout")?;
+    let mut arguments = json!({ "slot": "decision:rounding", "value": value });
+    if let Some(reason) = reason {
+        arguments["reason"] = json!(reason);
+    }
+    for message in [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "kvar-e2e", "version": "0" }
+            }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "context_set", "arguments": arguments }
+        }),
+    ] {
+        writeln!(stdin, "{message}")?;
+    }
+    stdin.flush()?;
+    let mut result = None;
+    for line in BufReader::new(stdout).lines() {
+        let reply: Value = serde_json::from_str(&line?)?;
+        if reply["id"] == 2 {
+            result = Some(reply["result"].clone());
+            break;
+        }
+    }
+    drop(stdin);
+    let _ = child.wait()?;
+    let result = result.ok_or("mcp server closed before answering context_set")?;
+    assert_ne!(result["isError"], true, "context_set failed: {result}");
+    Ok(result)
+}
+
+fn session_a_post_tool_payload(harness: Harness, cwd: &str, mcp_result: &Value) -> Option<Value> {
+    match harness {
+        Harness::Claude => Some(json!({
+            "session_id": "session-a",
+            "cwd": cwd,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "mcp__kvar__context_set",
+            "tool_input": { "slot": "decision:rounding" },
+            "tool_response": mcp_result["content"]
+        })),
+        Harness::Codex => Some(json!({
+            "session_id": "session-a",
+            "turn_id": "turn-a",
+            "cwd": cwd,
+            "hook_event_name": "PostToolUse",
+            "model": "gpt-5",
+            "tool_name": "mcp__kvar__context_set",
+            "tool_use_id": "call_a",
+            "tool_input": { "slot": "decision:rounding" },
+            "tool_response": mcp_result
+        })),
+        Harness::Agy => Some(json!({
+            "conversationId": "session-a",
+            "workspacePaths": [cwd],
+            "cwd": cwd,
+            "hookEventName": "PostToolUse",
+            "stepIdx": 4,
+            "toolCall": {
+                "id": "toolu_a",
+                "name": "call_mcp_tool",
+                "args": { "ServerName": "kvar", "ToolName": "context_set" }
+            }
+        })),
+        Harness::Opencode => None,
+    }
+}
+
+fn session_a_sets_rounding_decision(
+    harness: Harness,
+    state_dir: &Path,
+    repo: &Path,
+    value: &str,
+    reason: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let result = mcp_context_set(state_dir, repo, "session-a", value, reason)?;
+    let cwd = repo.to_string_lossy();
+    if let Some(payload) = session_a_post_tool_payload(harness, &cwd, &result) {
+        let out = run_hook_binary(state_dir, harness.as_str(), "post-tool", &payload)?;
+        assert!(out.status.success(), "session A post-tool must exit 0");
+    }
+    Ok(())
+}
+
+fn session_b_prompt_payload(harness: Harness, cwd: &str) -> Value {
+    match harness {
+        Harness::Claude => json!({
+            "session_id": "session-b",
+            "cwd": cwd,
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": "Add refund tests"
+        }),
+        Harness::Codex => json!({
+            "session_id": "session-b",
+            "turn_id": "turn-1",
+            "transcript_path": null,
+            "cwd": cwd,
+            "hook_event_name": "UserPromptSubmit",
+            "model": "gpt-5",
+            "prompt": "Add refund tests"
+        }),
+        Harness::Agy => json!({
+            "conversationId": "session-b",
+            "workspacePaths": [cwd],
+            "cwd": cwd,
+            "hookEventName": "PreInvocation",
+            "modelName": "auto",
+            "invocationNum": 0,
+            "lastUserInput": "Add refund tests"
+        }),
+        Harness::Opencode => json!({
+            "session_id": "session-b",
+            "cwd": cwd,
+            "prompt": "Add refund tests"
+        }),
+    }
+}
+
+fn session_b_edit_payload(harness: Harness, cwd: &str, file: &Path) -> Value {
+    match harness {
+        Harness::Claude => json!({
+            "session_id": "session-b",
+            "cwd": cwd,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Edit",
+            "tool_input": { "file_path": file }
+        }),
+        Harness::Codex => json!({
+            "session_id": "session-b",
+            "turn_id": "turn-1",
+            "cwd": cwd,
+            "hook_event_name": "PostToolUse",
+            "model": "gpt-5",
+            "tool_name": "apply_patch",
+            "tool_use_id": "call_1",
+            "tool_input": {
+                "command": "*** Begin Patch\n*** Update File: refunds.test.ts\n@@\n-test('refund', () => {});\n+test('refund rounds', () => {});\n*** End Patch"
+            },
+            "tool_response": "Success. Updated the following files:\nM refunds.test.ts"
+        }),
+        Harness::Agy => json!({
+            "conversationId": "session-b",
+            "workspacePaths": [cwd],
+            "cwd": cwd,
+            "hookEventName": "PostToolUse",
+            "stepIdx": 7,
+            "toolCall": {
+                "id": "toolu_02",
+                "name": "replace_file_content",
+                "args": { "TargetFile": file }
+            }
+        }),
+        Harness::Opencode => json!({
+            "session_id": "session-b",
+            "cwd": cwd,
+            "tool": "edit",
+            "args": { "path": file, "oldString": "refund", "newString": "refund rounds" }
+        }),
+    }
+}
+
+fn session_b_shell_payload(harness: Harness, cwd: &str, command: &str) -> Value {
+    match harness {
+        Harness::Claude => json!({
+            "session_id": "session-b",
+            "cwd": cwd,
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": command }
+        }),
+        Harness::Codex => json!({
+            "session_id": "session-b",
+            "turn_id": "turn-2",
+            "transcript_path": null,
+            "cwd": cwd,
+            "hook_event_name": "PreToolUse",
+            "model": "gpt-5",
+            "permission_mode": "default",
+            "tool_name": "Bash",
+            "tool_use_id": "call_2",
+            "tool_input": { "command": command }
+        }),
+        Harness::Agy => json!({
+            "conversationId": "session-b",
+            "workspacePaths": [cwd],
+            "cwd": cwd,
+            "hookEventName": "PreToolUse",
+            "modelName": "auto",
+            "stepIdx": 19,
+            "toolCall": {
+                "id": "toolu_03",
+                "name": "run_command",
+                "args": { "CommandLine": command }
+            }
+        }),
+        Harness::Opencode => json!({
+            "session_id": "session-b",
+            "cwd": cwd,
+            "tool": "shell",
+            "args": { "command": command }
+        }),
+    }
+}
+
+fn assert_pre_tool_allows(harness: Harness, out: &Output, context: &str) {
+    match harness {
+        Harness::Claude | Harness::Codex => assert_silent(out, context),
+        Harness::Agy | Harness::Opencode => {
+            assert!(out.status.success(), "{context}: exit {:?}", out.status);
+            assert!(out.stderr.is_empty(), "{context}: unexpected stderr");
+            let expected = if harness == Harness::Agy {
+                json!({ "decision": "allow" })
+            } else {
+                json!({})
+            };
+            let actual: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+            assert_eq!(actual, expected, "{context}");
+        }
+    }
+}
+
+fn pre_tool_block_reason(
+    harness: Harness,
+    out: &Output,
+) -> Result<String, Box<dyn std::error::Error>> {
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    let response: Value = serde_json::from_slice(&out.stdout)?;
+    let reason = match harness {
+        Harness::Claude | Harness::Codex => {
+            let hook_output = &response["hookSpecificOutput"];
+            assert_eq!(hook_output["hookEventName"], "PreToolUse");
+            assert_eq!(hook_output["permissionDecision"], "deny");
+            &hook_output["permissionDecisionReason"]
+        }
+        Harness::Agy => {
+            assert_eq!(response["decision"], "deny");
+            &response["reason"]
+        }
+        Harness::Opencode => {
+            assert_eq!(response["block"], true);
+            &response["reason"]
+        }
+    };
+    Ok(reason.as_str().ok_or("expected warning text")?.to_string())
+}
+
+fn assert_commit_guard_warns_after_sibling_mcp_decision_change(
+    harness: Harness,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let state_dir = tmp.path().join("state");
+    let repo = tmp.path().join("billing");
+    make_git_repo(&repo, "feat/refunds")?;
+    fs::write(repo.join("refunds.test.ts"), "test('refund', () => {});\n")?;
+    let cwd = repo.to_string_lossy().into_owned();
+    let name = harness.as_str();
+
+    session_a_sets_rounding_decision(
+        harness,
+        &state_dir,
+        &repo,
+        "Round prorated refunds up to integer cents.",
+        None,
+    )?;
+
+    let briefing = run_hook_binary(
+        &state_dir,
+        name,
+        "user-prompt",
+        &session_b_prompt_payload(harness, &cwd),
+    )?;
+    assert!(
+        String::from_utf8_lossy(&briefing.stdout).contains("decision:rounding"),
+        "{name} session B briefing must carry the original decision"
+    );
+    let edit = run_hook_binary(
+        &state_dir,
+        name,
+        "post-tool",
+        &session_b_edit_payload(harness, &cwd, &repo.join("refunds.test.ts")),
+    )?;
+    assert!(edit.status.success());
+
+    session_a_sets_rounding_decision(
+        harness,
+        &state_dir,
+        &repo,
+        "Use banker rounding on FX refunds.",
+        Some("Matches Stripe settlement totals."),
+    )?;
+
+    let unrelated = run_hook_binary(
+        &state_dir,
+        name,
+        "pre-tool",
+        &session_b_shell_payload(harness, &cwd, "git status && git log --grep commit"),
+    )?;
+    assert_pre_tool_allows(harness, &unrelated, "non-commit shell command");
+
+    let commit = session_b_shell_payload(
+        harness,
+        &cwd,
+        "git add -A && git commit -m 'test: cover refund rounding'",
+    );
+    let first = run_hook_binary(&state_dir, name, "pre-tool", &commit)?;
+    let warning = pre_tool_block_reason(harness, &first)?;
+    assert!(warning.contains("PRE-COMMIT GUARD"), "{warning}");
+    assert!(warning.contains("INVALIDATED"), "{warning}");
+    assert!(warning.contains("decision:rounding NOW"), "{warning}");
+    assert!(
+        warning.contains("Use banker rounding on FX refunds."),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("Round prorated refunds up to integer cents."),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("REASON: Matches Stripe settlement totals."),
+        "{warning}"
+    );
+
+    let retry = run_hook_binary(&state_dir, name, "pre-tool", &commit)?;
+    assert_pre_tool_allows(
+        harness,
+        &retry,
+        "second commit attempt after delivered warning",
+    );
+    Ok(())
+}
+
+#[test]
+fn claude_commit_guard_warns_after_sibling_changes_decision_through_mcp()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_commit_guard_warns_after_sibling_mcp_decision_change(Harness::Claude)
+}
+
+#[test]
+fn codex_commit_guard_warns_after_sibling_changes_decision_through_mcp()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_commit_guard_warns_after_sibling_mcp_decision_change(Harness::Codex)
+}
+
+#[test]
+fn agy_commit_guard_warns_after_sibling_changes_decision_through_mcp()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_commit_guard_warns_after_sibling_mcp_decision_change(Harness::Agy)
+}
+
+#[test]
+fn opencode_commit_guard_warns_after_sibling_changes_decision_through_mcp()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_commit_guard_warns_after_sibling_mcp_decision_change(Harness::Opencode)
+}
+
+fn pre_tool_matcher_tools(config: &Value) -> Vec<String> {
+    config
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|group| group["matcher"].as_str())
+        .flat_map(|matcher| matcher.split('|'))
+        .map(ToString::to_string)
+        .collect()
+}
+
+#[test]
+fn installed_pre_tool_hooks_cover_each_harness_shell_tool() -> Result<(), Box<dyn std::error::Error>>
+{
+    let tmp = TempDir::new()?;
+    let proj = tmp.path().join("proj");
+    fs::create_dir_all(&proj)?;
+    let reports = connect_harnesses(
+        &Harness::all(),
+        InstallScope::Project,
+        Some(&proj),
+        "/usr/local/bin/kvar",
+        ConnectOptions::default(),
+    )?;
+    assert!(reports.iter().all(|r| r.error.is_none()));
+
+    let read_json = |rel: &str| -> Result<Value, Box<dyn std::error::Error>> {
+        Ok(serde_json::from_str(&fs::read_to_string(proj.join(rel))?)?)
+    };
+
+    let claude = read_json(".claude/settings.json")?;
+    let claude_tools = pre_tool_matcher_tools(&claude["hooks"]["PreToolUse"]);
+    assert!(claude_tools.iter().any(|t| t == "Bash"), "{claude_tools:?}");
+
+    let codex = read_json(".codex/hooks.json")?;
+    let codex_tools = pre_tool_matcher_tools(&codex["hooks"]["PreToolUse"]);
+    assert!(codex_tools.iter().any(|t| t == "Bash"), "{codex_tools:?}");
+    assert!(
+        codex_tools.iter().any(|t| t == "apply_patch"),
+        "{codex_tools:?}"
+    );
+
+    let agy = read_json(".agents/hooks.json")?;
+    let agy_tools = pre_tool_matcher_tools(&agy["kvar"]["PreToolUse"]);
+    assert!(
+        agy_tools.iter().any(|t| t == "run_command"),
+        "{agy_tools:?}"
+    );
+
+    let plugin = fs::read_to_string(proj.join(".opencode/plugins/kvar/index.ts"))?;
+    assert!(plugin.contains(r#"ctx.tool.hook("execute.before""#));
+    assert!(plugin.contains(r#"ctx.tool.hook("execute.after""#));
+    assert!(plugin.contains(r#"["shell", "bash"].includes(toolName)"#));
+    assert!(plugin.contains("event.input"));
+    assert!(plugin.contains("throw new Error("));
+    assert!(!plugin.contains("event.args"));
     Ok(())
 }
