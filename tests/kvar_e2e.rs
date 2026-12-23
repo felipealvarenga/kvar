@@ -1566,3 +1566,87 @@ fn installed_pre_tool_hooks_cover_each_harness_shell_tool() -> Result<(), Box<dy
     assert!(!plugin.contains("event.args"));
     Ok(())
 }
+
+fn set_agent_rule(
+    store: &TopicStore,
+    topic: &str,
+    slot: &str,
+    value: &str,
+    session: &str,
+) -> Result<(), TopicError> {
+    store.upsert_state(&UpsertStateRequest {
+        topic,
+        slot,
+        value,
+        status: "active",
+        author_session: session,
+        harness: "claude",
+        cwd: "/",
+        authority: StateAuthority::Agent,
+        reason: None,
+    })?;
+    Ok(())
+}
+
+/// Session `claude:reader` is briefed, siblings write 16 long rules, then `updater` rewrites the first one.
+fn assert_all_rules_arrive_when_first_is_rewritten_by(
+    updater: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let store = TopicStore::open(&tmp.path().join("kvar.db"))?;
+    let topic = "rules-333333";
+    let subs = [TopicSubscription {
+        topic: topic.into(),
+        mode: SubscriptionMode::ReadWrite,
+    }];
+    set_agent_rule(&store, topic, "rule:seed", "Seed rule.", "claude:writer")?;
+    store
+        .poll_for_prompt(&subs, "claude:reader", "claude", "/tmp", "start")?
+        .ok_or("expected bootstrap")?;
+
+    let filler = "y".repeat(200);
+    for idx in 1..=16 {
+        let value = format!("RULE_MARKER_{idx} {filler}");
+        set_agent_rule(
+            &store,
+            topic,
+            &format!("rule:r{idx}"),
+            &value,
+            "claude:writer",
+        )?;
+    }
+    set_agent_rule(&store, topic, "rule:r1", "RULE_REWRITTEN now.", updater)?;
+
+    let mut delivered = String::new();
+    let mut drained = false;
+    for _ in 0..30 {
+        let Some(delta) =
+            store.poll_for_prompt(&subs, "claude:reader", "claude", "/tmp", "continue")?
+        else {
+            drained = true;
+            break;
+        };
+        delivered.push_str(&delta);
+    }
+    assert!(drained, "deltas must drain after {updater} rewrites a rule");
+    assert!(delivered.contains("RULE_REWRITTEN"));
+    for idx in 2..=16 {
+        assert!(
+            delivered.contains(&format!("RULE_MARKER_{idx} ")),
+            "rule {idx} never arrived after {updater} rewrote rule 1"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn delta_delivers_every_rule_when_a_sibling_rewrites_an_earlier_one()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_all_rules_arrive_when_first_is_rewritten_by("claude:writer")
+}
+
+#[test]
+fn delta_delivers_every_rule_when_the_reader_rewrites_an_earlier_one()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_all_rules_arrive_when_first_is_rewritten_by("claude:reader")
+}

@@ -264,15 +264,15 @@ pub(super) fn render_delta_budgeted(plan: &DeltaPlan, budget: usize, now: i64) -
     let mut admitted_count = 0usize;
     let mut used_bytes = out.len() + 64;
 
-    for (idx, item) in plan.items.iter().enumerate() {
-        let preview_cost = estimate_delta_item_bytes(item);
+    for (idx, sourced) in plan.items.iter().enumerate() {
+        let preview_cost = estimate_delta_item_bytes(&sourced.item);
         if idx > 0 && used_bytes + preview_cost > budget {
             break;
         }
         used_bytes += preview_cost;
         admitted_count += 1;
-        delivered_seq = delivered_seq.max(item.seq());
-        match item {
+        delivered_seq = delivered_seq.max(sourced.source_seq);
+        match &sourced.item {
             DeltaItem::Invalidated(inv) => invalidated.push(inv.clone()),
             DeltaItem::Challenge(ch) => challenges.push(ch.clone()),
             DeltaItem::NewState(slot) => new_state.push(slot.clone()),

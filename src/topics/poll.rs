@@ -122,12 +122,19 @@ impl DeltaItem {
     }
 }
 
+/// A delta item paired with the unseen log entry it covers.
+/// The cursor advances by `source_seq`; the item shows the slot's current value, which may be newer.
+pub(super) struct SourcedDeltaItem {
+    pub(super) source_seq: i64,
+    pub(super) item: DeltaItem,
+}
+
 pub(super) struct DeltaPlan {
     pub(super) topic: String,
     pub(super) from_seq: i64,
     pub(super) to_seq: i64,
     pub(super) conflicts: Vec<FileConflict>,
-    pub(super) items: Vec<DeltaItem>,
+    pub(super) items: Vec<SourcedDeltaItem>,
     pub(super) has_more_unfetched: bool,
     pub(super) active_siblings: Vec<SessionPresence>,
 }
@@ -286,7 +293,7 @@ fn build_ordered_delta_items_tx(
     topic: &str,
     from_seq: i64,
     window: &[TopicEntry],
-) -> Result<Vec<DeltaItem>, TopicError> {
+) -> Result<Vec<SourcedDeltaItem>, TopicError> {
     let mut last_idx_by_slot: HashMap<&str, usize> = HashMap::new();
     for (idx, entry) in window.iter().enumerate() {
         if (entry.kind == "state" || entry.kind == "challenge") && !entry.slot_key.is_empty() {
@@ -297,7 +304,10 @@ fn build_ordered_delta_items_tx(
     let mut items = Vec::with_capacity(window.len());
     for (idx, entry) in window.iter().enumerate() {
         if entry.kind == "turn" || entry.kind == "note" {
-            items.push(DeltaItem::Turn(entry.clone()));
+            items.push(SourcedDeltaItem {
+                source_seq: entry.seq,
+                item: DeltaItem::Turn(entry.clone()),
+            });
             continue;
         }
         if entry.slot_key.is_empty() {
@@ -308,7 +318,10 @@ fn build_ordered_delta_items_tx(
         }
         if let Some(item) = classify_slot_change_tx(conn, topic, &entry.slot_key, from_seq, false)?
         {
-            items.push(item);
+            items.push(SourcedDeltaItem {
+                source_seq: entry.seq,
+                item,
+            });
         }
     }
     Ok(items)
