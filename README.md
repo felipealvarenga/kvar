@@ -160,31 +160,45 @@ For MCP-only clients, add:
 
 ## Day-to-Day Commands
 
-Every topic command auto-resolves the topic for your current directory (pass `-t <topic>` to override):
+Your agents are briefed automatically and record their own goals and decisions. You need three commands:
 
 ```bash
-# Watch live truth, active siblings, and pending challenges in a corner pane
-kvar status --watch
+# See what your agents know and who is working (add --watch to keep it open)
+kvar status
 
-# Pin human-authority slots (goal, rule:<k>, decision:<k>, dead_end:<k>, blocked:<k>)
-kvar set rule:paid-invoice "Never mutate settled invoices; emit a credit note instead." -r "Finance compliance"
-kvar set decision:rounding "Use banker rounding on FX refunds."
-kvar set goal "Ship annual downgrade proration with 7-day grace window."
+# Set a rule agents cannot overwrite
+kvar set rule:paid-invoice "Never mutate settled invoices; emit a credit note instead."
 
-# Resolve pending agent challenges
-kvar accept rule:paid-invoice
-kvar dismiss rule:paid-invoice
+# An agent disagrees with something you set: take its version, or keep yours
+kvar accept
+kvar dismiss
+```
 
+`accept` and `dismiss` ask for a name, such as `rule:paid-invoice`, only when several challenges are pending. `kvar set` also takes `goal`, `decision:<k>`, `dead_end:<k>` and `blocked:<k>`.
+
+<details>
+<summary>Advanced</summary>
+
+Every command uses the topic for your current directory (pass `-t <topic>` to override):
+
+```bash
 # Share one core topic across multiple repos (read-only prevents accidental writes)
 kvar bind client-a product-core:ro --dir ~/dev/client-a
 
 # Inspect wiring, resolved topics, and pending challenges
 kvar doctor
 
+# Search history, read a full entry, or post a note
+kvar search "refund rounding"
+kvar read 42
+kvar note "Finance signed off on credit notes."
+
 # Export compacted Markdown, or permanently wipe stored history (from the main checkout: its worktrees too)
 kvar status > ~/notes/annual-downgrade.md
 kvar purge
 ```
+
+</details>
 
 ---
 

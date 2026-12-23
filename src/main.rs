@@ -20,11 +20,19 @@ use kvar::update::{UpdateOutcome, check_for_update, run_update};
 
 const MAX_HOOK_STDIN_BYTES: u64 = 2 * 1024 * 1024;
 
+const ADVANCED_HELP: &str = "\
+Advanced (run `kvar <command> --help`):
+  Look closer:   ls, read, search, note
+  Share topics:  bind, unbind
+  Maintain:      update, disconnect, purge
+  Integrate:     mcp";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "kvar",
     version,
-    about = "Local shared working context and belief invalidation across parallel AI coding agents"
+    about = "Local shared working context and belief invalidation across parallel AI coding agents",
+    after_help = ADVANCED_HELP
 )]
 struct Cli {
     /// Directory storing `kvar.db` (defaults to `$XDG_STATE_HOME/kvar` or `~/.local/state/kvar`).
@@ -37,7 +45,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Connect local coding harnesses (installs lifecycle hooks and stdio MCP in one command).
+    /// Connect your coding agents to kvar. Run once.
     Connect {
         /// Target harness (all, claude, opencode, agy, codex). Default connects detected harnesses.
         target: Option<CliTarget>,
@@ -62,6 +70,7 @@ enum Command {
     },
 
     /// Disconnect kvar hooks and stdio MCP from local coding harnesses.
+    #[command(hide = true)]
     Disconnect {
         /// Target harness (all, claude, opencode, agy, codex).
         #[arg(default_value = "all")]
@@ -83,7 +92,7 @@ enum Command {
         dry_run: bool,
     },
 
-    /// Check harness wiring, resolved topics, bindings, and pending challenges.
+    /// Check that everything is connected.
     Doctor {
         /// Inspect global (~/) or project configs.
         #[arg(long, default_value = "global")]
@@ -94,6 +103,7 @@ enum Command {
     },
 
     /// Update kvar to the latest GitHub release (verifies SHA-256 and swaps atomically).
+    #[command(hide = true)]
     Update {
         /// Only check whether a newer release is available without installing.
         #[arg(long, default_value_t = false)]
@@ -103,7 +113,7 @@ enum Command {
         version: Option<String>,
     },
 
-    /// Show live compacted context (state, challenges, active siblings, recent turns).
+    /// See what your agents know and who is working.
     Status {
         /// Topic name (defaults to the current directory's topic).
         #[arg(long, short = 't')]
@@ -116,9 +126,9 @@ enum Command {
         json: bool,
     },
 
-    /// Set a human-authority state slot (`goal`, `rule:<key>`, `decision:<key>`, `dead_end:<key>`, `blocked:<key>`).
+    /// Set a rule, goal, or decision that agents cannot overwrite.
     Set {
-        /// Slot id (e.g. `goal`, `rule:paid-invoice`, `decision:rounding`).
+        /// `rule:<key>`, `goal`, `decision:<key>`, `dead_end:<key>`, or `blocked:<key>`.
         slot: String,
         /// Concise active-voice statement.
         value: String,
@@ -133,25 +143,26 @@ enum Command {
         reason: Option<String>,
     },
 
-    /// Accept a pending agent challenge on a human slot, promoting it to human truth.
+    /// Accept an agent's proposed change to something you set.
     Accept {
-        /// Slot id (e.g. `rule:currency` or `goal`).
-        slot: String,
+        /// Slot id, such as `rule:currency`. Optional when only one challenge is pending.
+        slot: Option<String>,
         /// Topic name (defaults to the current directory's topic).
         #[arg(long, short = 't')]
         topic: Option<String>,
     },
 
-    /// Dismiss a pending agent challenge on a human slot while keeping the current human truth.
+    /// Dismiss an agent's proposed change and keep yours.
     Dismiss {
-        /// Slot id (e.g. `rule:currency` or `goal`).
-        slot: String,
+        /// Slot id, such as `rule:currency`. Optional when only one challenge is pending.
+        slot: Option<String>,
         /// Topic name (defaults to the current directory's topic).
         #[arg(long, short = 't')]
         topic: Option<String>,
     },
 
     /// Post a note or pasted spec into the topic feed.
+    #[command(hide = true)]
     Note {
         summary: String,
         #[arg(long)]
@@ -164,6 +175,7 @@ enum Command {
     },
 
     /// List active (or all) live topics.
+    #[command(hide = true)]
     Ls {
         #[arg(long, default_value_t = false)]
         all: bool,
@@ -172,6 +184,7 @@ enum Command {
     },
 
     /// Read a full entry body by sequence number, or tail entries after `--since`.
+    #[command(hide = true)]
     Read {
         seq: Option<i64>,
         /// Topic name (defaults to the current directory's topic).
@@ -186,6 +199,7 @@ enum Command {
     },
 
     /// Search topic history using SQLite FTS5.
+    #[command(hide = true)]
     Search {
         query: String,
         /// Optional topic filter; omit to search across all topics.
@@ -198,6 +212,7 @@ enum Command {
     },
 
     /// Bind a directory to one or more explicit topics (supports `:ro` suffix for read-only).
+    #[command(hide = true)]
     Bind {
         #[arg(required = true)]
         topics: Vec<String>,
@@ -208,6 +223,7 @@ enum Command {
     },
 
     /// Remove explicit topic binding(s) for a directory.
+    #[command(hide = true)]
     Unbind {
         topic: Option<String>,
         #[arg(long)]
@@ -215,6 +231,7 @@ enum Command {
     },
 
     /// Permanently delete a topic and all its stored turns, state, and bindings.
+    #[command(hide = true)]
     Purge {
         /// Topic name (defaults to the current directory's topic).
         #[arg(long, short = 't')]
@@ -222,6 +239,7 @@ enum Command {
     },
 
     /// Run the universal stdio MCP server (for any MCP client).
+    #[command(hide = true)]
     Mcp {
         /// Expose only read/sync/search tools and block all writes.
         #[arg(long, env = "KVAR_READ_ONLY", default_value_t = false)]
@@ -360,8 +378,8 @@ fn run_topic_cmd(db_path: &Path, command: Command) -> Result<(), Box<dyn std::er
             &status,
             reason.as_deref(),
         ),
-        Command::Accept { slot, topic } => cmd_accept(&store, topic.as_deref(), &slot),
-        Command::Dismiss { slot, topic } => cmd_dismiss(&store, topic.as_deref(), &slot),
+        Command::Accept { slot, topic } => cmd_accept(&store, topic.as_deref(), slot),
+        Command::Dismiss { slot, topic } => cmd_dismiss(&store, topic.as_deref(), slot),
         Command::Note {
             summary,
             body,
@@ -709,14 +727,55 @@ fn cmd_set(
     Ok(())
 }
 
+/// The topic and slot of the named challenge, or of the only one pending in this directory.
+fn resolve_challenge(
+    store: &TopicStore,
+    topic: Option<&str>,
+    slot: Option<String>,
+) -> Result<(String, String), Box<dyn std::error::Error>> {
+    if let Some(slot) = slot {
+        let topic = resolve_cli_write_topic(store, topic, Some(&slot))?;
+        return Ok((topic, slot));
+    }
+    let mut pending = Vec::new();
+    if let Some(topic) = topic {
+        let topic = resolve_cli_write_topic(store, Some(topic), None)?;
+        pending = store.list_pending_challenges(Some(&topic))?;
+    } else {
+        for sub in store.resolve_topics_for_cwd(&std::env::current_dir()?)? {
+            if sub.mode == SubscriptionMode::ReadOnly {
+                continue;
+            }
+            let mut found = store.list_pending_challenges(Some(&sub.topic))?;
+            found.retain(|c| sub.view == SubscriptionView::All || c.kind == "rule");
+            pending.extend(found);
+        }
+    }
+    match pending.as_slice() {
+        [] => Err("no pending challenges here".into()),
+        [only] => Ok((only.topic.clone(), only.slot_key.clone())),
+        several => {
+            let list: Vec<String> = several
+                .iter()
+                .map(|c| format!("  {}: {} -> {}", c.slot_key, c.value, c.challenge))
+                .collect();
+            Err(format!(
+                "several challenges are pending; name one:\n{}",
+                list.join("\n")
+            )
+            .into())
+        }
+    }
+}
+
 fn cmd_accept(
     store: &TopicStore,
     topic: Option<&str>,
-    slot_key: &str,
+    slot: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let resolved = resolve_cli_write_topic(store, topic, Some(slot_key))?;
+    let (resolved, slot_key) = resolve_challenge(store, topic, slot)?;
     let cwd = std::env::current_dir()?;
-    let slot = store.accept_challenge(&resolved, slot_key, &cwd.to_string_lossy())?;
+    let slot = store.accept_challenge(&resolved, &slot_key, &cwd.to_string_lossy())?;
     println!(
         "Accepted challenge on {} [human, {}] {} = {} (seq={})",
         slot.topic, slot.status, slot.slot_key, slot.value, slot.updated_seq
@@ -727,10 +786,10 @@ fn cmd_accept(
 fn cmd_dismiss(
     store: &TopicStore,
     topic: Option<&str>,
-    slot_key: &str,
+    slot: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let resolved = resolve_cli_write_topic(store, topic, Some(slot_key))?;
-    let slot = store.dismiss_challenge(&resolved, slot_key)?;
+    let (resolved, slot_key) = resolve_challenge(store, topic, slot)?;
+    let slot = store.dismiss_challenge(&resolved, &slot_key)?;
     println!(
         "Dismissed challenge on {} (kept human {} = {})",
         slot.topic, slot.slot_key, slot.value
