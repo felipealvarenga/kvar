@@ -1566,3 +1566,198 @@ fn installed_pre_tool_hooks_cover_each_harness_shell_tool() -> Result<(), Box<dy
     assert!(!plugin.contains("event.args"));
     Ok(())
 }
+
+fn set_agent_rule(
+    store: &TopicStore,
+    topic: &str,
+    slot: &str,
+    value: &str,
+    session: &str,
+) -> Result<(), TopicError> {
+    store.upsert_state(&UpsertStateRequest {
+        topic,
+        slot,
+        value,
+        status: "active",
+        author_session: session,
+        harness: "claude",
+        cwd: "/",
+        authority: StateAuthority::Agent,
+        reason: None,
+    })?;
+    Ok(())
+}
+
+/// Session `claude:reader` is briefed, siblings write 16 long rules, then `updater` rewrites the first one.
+fn assert_all_rules_arrive_when_first_is_rewritten_by(
+    updater: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let store = TopicStore::open(&tmp.path().join("kvar.db"))?;
+    let topic = "rules-333333";
+    let subs = [TopicSubscription {
+        topic: topic.into(),
+        mode: SubscriptionMode::ReadWrite,
+    }];
+    set_agent_rule(&store, topic, "rule:seed", "Seed rule.", "claude:writer")?;
+    store
+        .poll_for_prompt(&subs, "claude:reader", "claude", "/tmp", "start")?
+        .ok_or("expected bootstrap")?;
+
+    let filler = "y".repeat(200);
+    for idx in 1..=16 {
+        let value = format!("RULE_MARKER_{idx} {filler}");
+        set_agent_rule(
+            &store,
+            topic,
+            &format!("rule:r{idx}"),
+            &value,
+            "claude:writer",
+        )?;
+    }
+    set_agent_rule(&store, topic, "rule:r1", "RULE_REWRITTEN now.", updater)?;
+
+    let mut delivered = String::new();
+    let mut drained = false;
+    for _ in 0..30 {
+        let Some(delta) =
+            store.poll_for_prompt(&subs, "claude:reader", "claude", "/tmp", "continue")?
+        else {
+            drained = true;
+            break;
+        };
+        delivered.push_str(&delta);
+    }
+    assert!(drained, "deltas must drain after {updater} rewrites a rule");
+    assert!(delivered.contains("RULE_REWRITTEN"));
+    for idx in 2..=16 {
+        assert!(
+            delivered.contains(&format!("RULE_MARKER_{idx} ")),
+            "rule {idx} never arrived after {updater} rewrote rule 1"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn delta_delivers_every_rule_when_a_sibling_rewrites_an_earlier_one()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_all_rules_arrive_when_first_is_rewritten_by("claude:writer")
+}
+
+#[test]
+fn delta_delivers_every_rule_when_the_reader_rewrites_an_earlier_one()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_all_rules_arrive_when_first_is_rewritten_by("claude:reader")
+}
+
+fn run_kvar(
+    state_dir: &Path,
+    cwd: &Path,
+    args: &[&str],
+) -> Result<Output, Box<dyn std::error::Error>> {
+    Ok(Command::new(env!("CARGO_BIN_EXE_kvar"))
+        .arg("--state")
+        .arg(state_dir)
+        .args(args)
+        .current_dir(cwd)
+        .env("KVAR_NO_UPDATE_CHECK", "1")
+        .env_remove("KVAR_TOPICS")
+        .env_remove("KVAR_STATE")
+        .output()?)
+}
+
+#[test]
+fn default_writes_and_purge_skip_read_only_topics() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let state_dir = tmp.path().join("state");
+    let repo = tmp.path().join("billing");
+    make_git_repo(&repo, "main")?;
+    let store = TopicStore::open(&state_dir.join("kvar.db"))?;
+    set_agent_rule(
+        &store,
+        "core",
+        "rule:auth",
+        "Use OAuth2 PKCE.",
+        "claude:core",
+    )?;
+    store.bind_directory(&repo, "core", SubscriptionMode::ReadOnly)?;
+
+    let refused = run_kvar(&state_dir, &repo, &["purge"])?;
+    assert!(
+        !refused.status.success(),
+        "purge must fail when only read-only topics are bound"
+    );
+    assert_eq!(store.read_since("core", 0, 10)?.len(), 1);
+
+    store.bind_directory(&repo, "zeta", SubscriptionMode::ReadWrite)?;
+    let set = run_kvar(&state_dir, &repo, &["set", "rule:local", "Keep it local."])?;
+    assert!(
+        set.status.success(),
+        "default write must reach the writable topic: {}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    mcp_context_set(&state_dir, &repo, "session-a", "Round up.", None)?;
+    assert_eq!(store.read_since("zeta", 0, 10)?.len(), 2);
+
+    let purged = run_kvar(&state_dir, &repo, &["purge"])?;
+    assert!(purged.status.success());
+    assert!(store.read_since("zeta", 0, 10)?.is_empty());
+    assert_eq!(store.read_since("core", 0, 10)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn replaying_a_human_value_does_not_take_over_a_pending_challenge()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let state_dir = tmp.path().join("state");
+    let repo = tmp.path().join("billing");
+    make_git_repo(&repo, "main")?;
+    let cwd = repo.to_string_lossy().into_owned();
+    let human = run_kvar(
+        &state_dir,
+        &repo,
+        &["set", "decision:rounding", "Round up."],
+    )?;
+    assert!(human.status.success());
+    run_hook_binary(
+        &state_dir,
+        "claude",
+        "user-prompt",
+        &session_b_prompt_payload(Harness::Claude, &cwd),
+    )?;
+
+    // OpenCode sends no post-tool event for context_set, so this challenge keeps its `mcp:` author.
+    session_a_sets_rounding_decision(
+        Harness::Opencode,
+        &state_dir,
+        &repo,
+        "Round half to even.",
+        Some("Less bias."),
+    )?;
+
+    let replay = mcp_context_set(&state_dir, &repo, "session-b", "Round up.", None)?;
+    let mut payload = session_a_post_tool_payload(Harness::Claude, &cwd, &replay)
+        .ok_or("expected a Claude post-tool payload")?;
+    payload["session_id"] = json!("session-b");
+    let stamped = run_hook_binary(&state_dir, "claude", "post-tool", &payload)?;
+    assert!(stamped.status.success());
+
+    let store = TopicStore::open(&state_dir.join("kvar.db"))?;
+    let pending = store.list_pending_challenges(None)?;
+    let challenge = pending.first().ok_or("expected a pending challenge")?;
+    assert_eq!(challenge.challenge_author, "mcp:session-a");
+
+    let prompt = run_hook_binary(
+        &state_dir,
+        "claude",
+        "user-prompt",
+        &session_b_prompt_payload(Harness::Claude, &cwd),
+    )?;
+    assert!(
+        String::from_utf8_lossy(&prompt.stdout).contains("Round half to even."),
+        "session B must still be told about session A's challenge"
+    );
+    Ok(())
+}

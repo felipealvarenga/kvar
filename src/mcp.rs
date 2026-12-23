@@ -139,13 +139,13 @@ impl KvarServer {
         Parameters(args): Parameters<ContextSetArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let session_id = self.session_id.clone();
-        let slot = self
+        let outcome = self
             .run_store(move |store| {
                 let cwd = current_dir_path();
-                let topic = resolve_mcp_topic(store, args.topic)?;
+                let topic = resolve_mcp_write_topic(store, args.topic)?;
                 store.ensure_topic_writable_for_cwd(&cwd, &topic)?;
                 let status = args.status.unwrap_or_else(|| "active".to_string());
-                store.upsert_state(&UpsertStateRequest {
+                store.write_state(&UpsertStateRequest {
                     topic: &topic,
                     slot: &args.slot,
                     value: &args.value,
@@ -158,11 +158,9 @@ impl KvarServer {
                 })
             })
             .await?;
-        let seq = if slot.challenged {
-            slot.challenge_seq
-        } else {
-            slot.updated_seq
-        };
+        // `seq` is a write receipt: hooks stamp the calling session as the author of that entry.
+        let seq = outcome.created_seq();
+        let slot = outcome.into_slot();
         json_tool_result(&json!({
             "topic": slot.topic,
             "seq": seq,
@@ -182,7 +180,7 @@ impl KvarServer {
         let entry = self
             .run_store(move |store| {
                 let cwd = current_dir_path();
-                let topic = resolve_mcp_topic(store, args.topic)?;
+                let topic = resolve_mcp_write_topic(store, args.topic)?;
                 store.ensure_topic_writable_for_cwd(&cwd, &topic)?;
                 let files: Vec<FileTouch> = args
                     .files
@@ -313,12 +311,29 @@ fn resolve_mcp_topic(store: &TopicStore, explicit: Option<String>) -> Result<Str
     }
     let cwd = current_dir_path();
     let subs = store.resolve_topics_for_cwd(&cwd)?;
-    subs.into_iter().next().map(|s| s.topic).ok_or_else(|| {
-        TopicError::InvalidTopic(
-            "could not infer topic from working directory; pass `topic` explicitly or run `kvar bind <topic>`"
-                .into(),
-        )
-    })
+    subs.into_iter()
+        .next()
+        .map(|s| s.topic)
+        .ok_or_else(no_inferred_topic)
+}
+
+fn resolve_mcp_write_topic(
+    store: &TopicStore,
+    explicit: Option<String>,
+) -> Result<String, TopicError> {
+    match explicit {
+        Some(t) if !t.trim().is_empty() => Ok(t),
+        _ => store
+            .default_write_topic(&current_dir_path())?
+            .ok_or_else(no_inferred_topic),
+    }
+}
+
+fn no_inferred_topic() -> TopicError {
+    TopicError::InvalidTopic(
+        "could not infer topic from working directory; pass `topic` explicitly or run `kvar bind <topic>`"
+            .into(),
+    )
 }
 
 fn current_dir_path() -> PathBuf {
