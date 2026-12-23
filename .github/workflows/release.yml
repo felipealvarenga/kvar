@@ -29,11 +29,11 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             musl: true
-          # Cross-compiled and untested: GitHub's arm64 Macs are often unavailable for hours.
+          # Cross-compiled: GitHub's Macs are often unavailable for hours. Run CI by hand to test on macOS.
           - os: ubuntu-24.04
             target: aarch64-apple-darwin
             musl: false
-          - os: macos-15-intel
+          - os: ubuntu-24.04
             target: x86_64-apple-darwin
             musl: false
     steps:
@@ -52,14 +52,14 @@ jobs:
           key: release-${{ matrix.target }}
 
       - name: Install the macOS cross-compiler
-        if: matrix.target == 'aarch64-apple-darwin'
+        if: ${{ !matrix.musl }}
         run: |
           python3 -m venv "$RUNNER_TEMP/zig"
           "$RUNNER_TEMP/zig/bin/pip" install --quiet cargo-zigbuild==0.25.1 ziglang==0.17.1
           echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
 
       - name: Run tests
-        if: matrix.target != 'aarch64-apple-darwin'
+        if: matrix.musl
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
@@ -67,7 +67,7 @@ jobs:
 
       - name: Build release binary
         env:
-          CARGO_BUILD: ${{ matrix.target == 'aarch64-apple-darwin' && 'zigbuild' || 'build' }}
+          CARGO_BUILD: ${{ matrix.musl && 'build' || 'zigbuild' }}
           MACOSX_DEPLOYMENT_TARGET: "11.0"
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
