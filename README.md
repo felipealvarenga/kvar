@@ -164,7 +164,7 @@ Your agents are briefed automatically and record their own goals and decisions. 
 
 > Never change a settled invoice, emit a credit note instead.
 
-The agent saves your sentence, every worktree gets it, and in Claude Code it becomes *your* rule: agents can propose a change but not overwrite it. That happens only when the saved text is a whole sentence you typed in your last message. Questions, longer pastes and reworded text stay agent rules, which other agents can change. A short one-line paste looks like typing.
+The agent saves your sentence, every worktree gets it, and in Claude Code it becomes *your* rule: agents can propose a change but not overwrite it. That happens only when the saved text is a whole sentence you typed in your last message. Questions, list items, quotes, code, longer pastes and reworded text stay agent rules, which other agents can change. A short one-line paste looks like typing.
 
 A few commands cover the rest:
 
