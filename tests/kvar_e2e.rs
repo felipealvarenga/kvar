@@ -2277,3 +2277,93 @@ fn worktree_deltas_stay_in_budget_and_hide_main_checkout_activity() -> TestResul
     }
     Ok(())
 }
+
+#[test]
+fn accept_and_dismiss_need_no_name_when_one_challenge_is_pending() -> TestResult {
+    let r = WorktreeRepo::new()?;
+    r.cli(&r.main, &["set", "rule:money", "Use cents."])?;
+    r.cli(&r.main, &["set", "goal", "Ship it."])?;
+    let none = run_kvar(&r.state, &r.a, &["accept"])?;
+    assert!(String::from_utf8_lossy(&none.stderr).contains("no pending challenges"));
+
+    r.agent_set(&r.a, "rule:money", "Use micro-cents.", "claude:w")?;
+    r.agent_set(&r.main, "goal", "Ship later.", "claude:w")?;
+    let several = run_kvar(&r.state, &r.main, &["accept"])?;
+    let message = String::from_utf8_lossy(&several.stderr);
+    assert!(!several.status.success());
+    assert!(
+        message.contains("rule:money") && message.contains("goal"),
+        "{message}"
+    );
+
+    assert!(
+        r.cli(&r.b, &["accept"])?
+            .contains("rule:money = Use micro-cents.")
+    );
+    assert!(
+        r.cli(&r.main, &["dismiss"])?
+            .contains("kept human goal = Ship it.")
+    );
+    Ok(())
+}
+
+#[test]
+fn pending_challenge_list_tells_same_named_slots_apart() -> TestResult {
+    let r = WorktreeRepo::new()?;
+    r.cli(&r.main, &["bind", "x", "y"])?;
+    for topic in ["x", "y"] {
+        r.cli(&r.main, &["set", "-t", topic, "goal", "Ship it."])?;
+        set_agent_rule(
+            &r.store,
+            topic,
+            "goal",
+            &format!("Later in {topic}."),
+            "claude:w",
+        )?;
+    }
+    let several = run_kvar(&r.state, &r.main, &["accept"])?;
+    let message = String::from_utf8_lossy(&several.stderr);
+    for topic in ["x", "y"] {
+        assert!(message.contains(&format!("-t {topic} goal")), "{message}");
+    }
+    r.cli(&r.main, &["accept", "-t", "y", "goal"])?;
+    assert!(
+        r.cli(&r.main, &["status", "-t", "y"])?
+            .contains("Later in y.")
+    );
+    assert!(r.cli(&r.main, &["accept"])?.contains("Later in x."));
+    Ok(())
+}
+
+#[test]
+fn help_shows_everyday_commands_first_and_names_every_other_one() -> TestResult {
+    let tmp = TempDir::new()?;
+    let out = run_kvar(tmp.path(), tmp.path(), &["--help"])?;
+    let help = String::from_utf8(out.stdout)?;
+    let (everyday, advanced) = help.split_once("Advanced").ok_or("expected both groups")?;
+    for name in ["connect", "doctor", "status", "set", "accept", "dismiss"] {
+        assert!(
+            everyday.contains(&format!("\n  {name} ")),
+            "{name} in {help}"
+        );
+    }
+    for name in [
+        "ls",
+        "read",
+        "search",
+        "note",
+        "bind",
+        "unbind",
+        "update",
+        "disconnect",
+        "purge",
+        "mcp",
+    ] {
+        assert!(advanced.contains(name), "{name} in {help}");
+        assert!(
+            !everyday.contains(&format!("\n  {name} ")),
+            "{name} in {help}"
+        );
+    }
+    Ok(())
+}
