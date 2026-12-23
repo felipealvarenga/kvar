@@ -147,7 +147,7 @@ impl KvarServer {
 
     #[tool(
         name = "context_set",
-        description = "Upsert a compacted state slot (`goal`, `rule:<key>`, `decision:<key>`, `dead_end:<key>`, `blocked:<key>`). Write one short active-voice sentence (20 words max). In a linked Git worktree, `rule:` slots are shared by the whole repo and all other slots stay in that worktree. Pass `reason` when reversing a slot or challenging a human slot. Blocks secrets."
+        description = "Upsert a compacted state slot (`goal`, `rule:<key>`, `decision:<key>`, `dead_end:<key>`, `blocked:<key>`). Write one short active-voice sentence (20 words max). When the user states a lasting rule, save their whole sentence exactly as typed; kvar protects it as theirs if they typed it, not if they pasted it. In a linked Git worktree, `rule:` slots are shared by the whole repo and all other slots stay in that worktree. Pass `reason` when reversing a slot or challenging a human slot. Blocks secrets."
     )]
     async fn context_set(
         &self,
@@ -310,6 +310,7 @@ impl ServerHandler for KvarServer {
                  If you did not receive an injected context packet, call `context_sync` before starting work (topic defaults to the current repo). \
                  Call `context_set(slot, value, reason?)` for goal, rule:<k>, decision:<k>, dead_end:<k>, or blocked:<k> changes. \
                  Write one short active-voice sentence (20 words max), conditions first, exact file paths or symbols. \
+                 When the user states a lasting rule, save their whole sentence as `rule:<k>` exactly as typed; kvar protects it as theirs if they typed it, not if they pasted it. \
                  Human-set slots cannot be overwritten by agents; `context_set` records a challenge for human review. \
                  Call `context_read(seq, topic?)` for full text and `context_search(query, topic?)` for older turns.",
             )

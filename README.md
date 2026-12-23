@@ -154,19 +154,25 @@ For MCP-only clients, add:
 
 - **Rules belong to the repo, everything else belongs to the worktree:** Each linked Git worktree gets its own goal, decisions, and turns automatically, and sees the `rule:*` slots of the main checkout. To share a decision with every worktree, make it a rule. Topics are keyed by canonical Git directory (`<repo>-<6hex>`, plus `/wt-<name>-<6hex>` in a worktree), so switching branches or rebasing never wipes context and unrelated repos with the same folder name never collide. See [the design](docs/design/worktree-scopes.md).
 - **Lossless bounded delivery:** Bootstrap never truncates `STATE` or `PROTOCOL`. Deltas page oldest-first within a global byte budget and advance a session's cursor strictly through delivered entries.
-- **Human vs. agent authority:** Slots written from your CLI (`kvar set ...`) are marked `human`. Identical agent replays are no-ops; differing agent proposals become `CHALLENGE` records until you run `kvar accept` or `kvar dismiss`. *(Workflow guard — any agent granted unrestricted shell access can run CLI commands.)*
+- **Human vs. agent authority:** Slots written from your CLI (`kvar set ...`) and rules you typed in Claude Code are marked `human`. Identical agent replays are no-ops; differing agent proposals become `CHALLENGE` records until you run `kvar accept` or `kvar dismiss`. *(Workflow guard — any agent granted unrestricted shell access can run CLI commands.)*
 
 ---
 
 ## Day-to-Day Commands
 
-Your agents are briefed automatically and record their own goals and decisions. You need three commands:
+Your agents are briefed automatically and record their own goals and decisions. To set a rule, just say it in chat:
+
+> Never change a settled invoice, emit a credit note instead.
+
+The agent saves your sentence, every worktree gets it, and in Claude Code it becomes *your* rule: agents can propose a change but not overwrite it. That happens only when the saved text is a whole sentence you typed in your last message. Questions, longer pastes and reworded text stay agent rules, which other agents can change. A short one-line paste looks like typing.
+
+A few commands cover the rest:
 
 ```bash
 # See what your agents know and who is working (add --watch to keep it open)
 kvar status
 
-# Set a rule agents cannot overwrite
+# Set a protected rule yourself (needed for OpenCode, Codex, and agy, where chat rules stay agent rules)
 kvar set rule:paid-invoice "Never mutate settled invoices; emit a credit note instead."
 
 # An agent disagrees with something you set: take its version, or keep yours
