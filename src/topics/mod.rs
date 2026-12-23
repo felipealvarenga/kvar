@@ -255,6 +255,34 @@ pub struct UpsertStateRequest<'a> {
     pub reason: Option<&'a str>,
 }
 
+/// What `write_state` did with a request.
+#[derive(Debug, Clone)]
+pub enum StateWriteOutcome {
+    /// A new state entry was recorded.
+    Written(StateSlot),
+    /// The human slot was kept and a new challenge entry was recorded.
+    Challenged(StateSlot),
+    /// The request matched the current human slot, so nothing was recorded.
+    Unchanged(StateSlot),
+}
+
+impl StateWriteOutcome {
+    /// Sequence of the entry this write created, if any.
+    pub const fn created_seq(&self) -> Option<i64> {
+        match self {
+            Self::Written(slot) => Some(slot.updated_seq),
+            Self::Challenged(slot) => Some(slot.challenge_seq),
+            Self::Unchanged(_) => None,
+        }
+    }
+
+    pub fn into_slot(self) -> StateSlot {
+        match self {
+            Self::Written(slot) | Self::Challenged(slot) | Self::Unchanged(slot) => slot,
+        }
+    }
+}
+
 pub struct PublishTurnRequest<'a> {
     pub topic: &'a str,
     pub session_id: &'a str,
@@ -320,6 +348,13 @@ impl TopicStore {
     }
 
     pub fn upsert_state(&self, req: &UpsertStateRequest<'_>) -> Result<StateSlot, TopicError> {
+        self.write_state(req).map(StateWriteOutcome::into_slot)
+    }
+
+    pub fn write_state(
+        &self,
+        req: &UpsertStateRequest<'_>,
+    ) -> Result<StateWriteOutcome, TopicError> {
         let validated = validate_state_request(req)?;
         let branch = if req.cwd.is_empty() {
             String::new()
@@ -341,7 +376,7 @@ impl TopicStore {
         {
             if cur.status == validated.status && cur.value == validated.value {
                 tx.commit()?;
-                return Ok(cur.clone());
+                return Ok(StateWriteOutcome::Unchanged(cur.clone()));
             }
             let slot = apply_slot_challenge_tx(
                 &tx,
@@ -361,7 +396,7 @@ impl TopicStore {
                 },
             )?;
             tx.commit()?;
-            return Ok(slot);
+            return Ok(StateWriteOutcome::Challenged(slot));
         }
 
         let prev_seq = existing.as_ref().map_or(0, |s| s.updated_seq);
@@ -396,7 +431,7 @@ impl TopicStore {
             },
         )?;
         tx.commit()?;
-        Ok(slot)
+        Ok(StateWriteOutcome::Written(slot))
     }
 
     pub fn publish_turn(

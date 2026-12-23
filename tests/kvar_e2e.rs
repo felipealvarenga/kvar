@@ -1706,3 +1706,58 @@ fn default_writes_and_purge_skip_read_only_topics() -> Result<(), Box<dyn std::e
     assert_eq!(store.read_since("core", 0, 10)?.len(), 1);
     Ok(())
 }
+
+#[test]
+fn replaying_a_human_value_does_not_take_over_a_pending_challenge()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let state_dir = tmp.path().join("state");
+    let repo = tmp.path().join("billing");
+    make_git_repo(&repo, "main")?;
+    let cwd = repo.to_string_lossy().into_owned();
+    let human = run_kvar(
+        &state_dir,
+        &repo,
+        &["set", "decision:rounding", "Round up."],
+    )?;
+    assert!(human.status.success());
+    run_hook_binary(
+        &state_dir,
+        "claude",
+        "user-prompt",
+        &session_b_prompt_payload(Harness::Claude, &cwd),
+    )?;
+
+    // OpenCode sends no post-tool event for context_set, so this challenge keeps its `mcp:` author.
+    session_a_sets_rounding_decision(
+        Harness::Opencode,
+        &state_dir,
+        &repo,
+        "Round half to even.",
+        Some("Less bias."),
+    )?;
+
+    let replay = mcp_context_set(&state_dir, &repo, "session-b", "Round up.", None)?;
+    let mut payload = session_a_post_tool_payload(Harness::Claude, &cwd, &replay)
+        .ok_or("expected a Claude post-tool payload")?;
+    payload["session_id"] = json!("session-b");
+    let stamped = run_hook_binary(&state_dir, "claude", "post-tool", &payload)?;
+    assert!(stamped.status.success());
+
+    let store = TopicStore::open(&state_dir.join("kvar.db"))?;
+    let pending = store.list_pending_challenges(None)?;
+    let challenge = pending.first().ok_or("expected a pending challenge")?;
+    assert_eq!(challenge.challenge_author, "mcp:session-a");
+
+    let prompt = run_hook_binary(
+        &state_dir,
+        "claude",
+        "user-prompt",
+        &session_b_prompt_payload(Harness::Claude, &cwd),
+    )?;
+    assert!(
+        String::from_utf8_lossy(&prompt.stdout).contains("Round half to even."),
+        "session B must still be told about session A's challenge"
+    );
+    Ok(())
+}

@@ -139,13 +139,13 @@ impl KvarServer {
         Parameters(args): Parameters<ContextSetArgs>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let session_id = self.session_id.clone();
-        let slot = self
+        let outcome = self
             .run_store(move |store| {
                 let cwd = current_dir_path();
                 let topic = resolve_mcp_write_topic(store, args.topic)?;
                 store.ensure_topic_writable_for_cwd(&cwd, &topic)?;
                 let status = args.status.unwrap_or_else(|| "active".to_string());
-                store.upsert_state(&UpsertStateRequest {
+                store.write_state(&UpsertStateRequest {
                     topic: &topic,
                     slot: &args.slot,
                     value: &args.value,
@@ -158,11 +158,9 @@ impl KvarServer {
                 })
             })
             .await?;
-        let seq = if slot.challenged {
-            slot.challenge_seq
-        } else {
-            slot.updated_seq
-        };
+        // `seq` is a write receipt: hooks stamp the calling session as the author of that entry.
+        let seq = outcome.created_seq();
+        let slot = outcome.into_slot();
         json_tool_result(&json!({
             "topic": slot.topic,
             "seq": seq,
