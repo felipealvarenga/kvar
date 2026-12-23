@@ -142,7 +142,7 @@ impl KvarServer {
         let slot = self
             .run_store(move |store| {
                 let cwd = current_dir_path();
-                let topic = resolve_mcp_topic(store, args.topic)?;
+                let topic = resolve_mcp_write_topic(store, args.topic)?;
                 store.ensure_topic_writable_for_cwd(&cwd, &topic)?;
                 let status = args.status.unwrap_or_else(|| "active".to_string());
                 store.upsert_state(&UpsertStateRequest {
@@ -182,7 +182,7 @@ impl KvarServer {
         let entry = self
             .run_store(move |store| {
                 let cwd = current_dir_path();
-                let topic = resolve_mcp_topic(store, args.topic)?;
+                let topic = resolve_mcp_write_topic(store, args.topic)?;
                 store.ensure_topic_writable_for_cwd(&cwd, &topic)?;
                 let files: Vec<FileTouch> = args
                     .files
@@ -313,12 +313,29 @@ fn resolve_mcp_topic(store: &TopicStore, explicit: Option<String>) -> Result<Str
     }
     let cwd = current_dir_path();
     let subs = store.resolve_topics_for_cwd(&cwd)?;
-    subs.into_iter().next().map(|s| s.topic).ok_or_else(|| {
-        TopicError::InvalidTopic(
-            "could not infer topic from working directory; pass `topic` explicitly or run `kvar bind <topic>`"
-                .into(),
-        )
-    })
+    subs.into_iter()
+        .next()
+        .map(|s| s.topic)
+        .ok_or_else(no_inferred_topic)
+}
+
+fn resolve_mcp_write_topic(
+    store: &TopicStore,
+    explicit: Option<String>,
+) -> Result<String, TopicError> {
+    match explicit {
+        Some(t) if !t.trim().is_empty() => Ok(t),
+        _ => store
+            .default_write_topic(&current_dir_path())?
+            .ok_or_else(no_inferred_topic),
+    }
+}
+
+fn no_inferred_topic() -> TopicError {
+    TopicError::InvalidTopic(
+        "could not infer topic from working directory; pass `topic` explicitly or run `kvar bind <topic>`"
+            .into(),
+    )
 }
 
 fn current_dir_path() -> PathBuf {

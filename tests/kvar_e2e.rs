@@ -1650,3 +1650,59 @@ fn delta_delivers_every_rule_when_the_reader_rewrites_an_earlier_one()
 -> Result<(), Box<dyn std::error::Error>> {
     assert_all_rules_arrive_when_first_is_rewritten_by("claude:reader")
 }
+
+fn run_kvar(
+    state_dir: &Path,
+    cwd: &Path,
+    args: &[&str],
+) -> Result<Output, Box<dyn std::error::Error>> {
+    Ok(Command::new(env!("CARGO_BIN_EXE_kvar"))
+        .arg("--state")
+        .arg(state_dir)
+        .args(args)
+        .current_dir(cwd)
+        .env("KVAR_NO_UPDATE_CHECK", "1")
+        .env_remove("KVAR_TOPICS")
+        .env_remove("KVAR_STATE")
+        .output()?)
+}
+
+#[test]
+fn default_writes_and_purge_skip_read_only_topics() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let state_dir = tmp.path().join("state");
+    let repo = tmp.path().join("billing");
+    make_git_repo(&repo, "main")?;
+    let store = TopicStore::open(&state_dir.join("kvar.db"))?;
+    set_agent_rule(
+        &store,
+        "core",
+        "rule:auth",
+        "Use OAuth2 PKCE.",
+        "claude:core",
+    )?;
+    store.bind_directory(&repo, "core", SubscriptionMode::ReadOnly)?;
+
+    let refused = run_kvar(&state_dir, &repo, &["purge"])?;
+    assert!(
+        !refused.status.success(),
+        "purge must fail when only read-only topics are bound"
+    );
+    assert_eq!(store.read_since("core", 0, 10)?.len(), 1);
+
+    store.bind_directory(&repo, "zeta", SubscriptionMode::ReadWrite)?;
+    let set = run_kvar(&state_dir, &repo, &["set", "rule:local", "Keep it local."])?;
+    assert!(
+        set.status.success(),
+        "default write must reach the writable topic: {}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    mcp_context_set(&state_dir, &repo, "session-a", "Round up.", None)?;
+    assert_eq!(store.read_since("zeta", 0, 10)?.len(), 2);
+
+    let purged = run_kvar(&state_dir, &repo, &["purge"])?;
+    assert!(purged.status.success());
+    assert!(store.read_since("zeta", 0, 10)?.is_empty());
+    assert_eq!(store.read_since("core", 0, 10)?.len(), 1);
+    Ok(())
+}

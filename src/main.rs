@@ -592,6 +592,9 @@ fn cmd_update(check_only: bool, version: Option<&str>) -> Result<(), Box<dyn std
     Ok(())
 }
 
+const NO_INFERRED_TOPIC: &str =
+    "could not infer topic from current directory; pass `-t <topic>` or run `kvar bind <topic>`";
+
 fn resolve_cli_topic(
     store: &TopicStore,
     explicit: Option<String>,
@@ -606,10 +609,19 @@ fn resolve_cli_topic(
     if let Some(first) = subs.into_iter().next() {
         return Ok(first.topic);
     }
-    Err(
-        "could not infer topic from current directory; pass `-t <topic>` or run `kvar bind <topic>`"
-            .into(),
-    )
+    Err(NO_INFERRED_TOPIC.into())
+}
+
+fn resolve_cli_write_topic(
+    store: &TopicStore,
+    explicit: Option<String>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    match explicit {
+        Some(t) if !t.trim().is_empty() => Ok(t),
+        _ => store
+            .default_write_topic(&std::env::current_dir()?)?
+            .ok_or_else(|| NO_INFERRED_TOPIC.into()),
+    }
 }
 
 fn cmd_status(
@@ -654,7 +666,7 @@ fn cmd_set(
     status: &str,
     reason: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let resolved = resolve_cli_topic(store, topic)?;
+    let resolved = resolve_cli_write_topic(store, topic)?;
     let cwd = std::env::current_dir()?;
     store.ensure_topic_writable_for_cwd(&cwd, &resolved)?;
     let slot = store.upsert_state(&UpsertStateRequest {
@@ -680,7 +692,7 @@ fn cmd_accept(
     topic: Option<String>,
     slot_key: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let resolved = resolve_cli_topic(store, topic)?;
+    let resolved = resolve_cli_write_topic(store, topic)?;
     let cwd = std::env::current_dir()?;
     store.ensure_topic_writable_for_cwd(&cwd, &resolved)?;
     let slot = store.accept_challenge(&resolved, slot_key, &cwd.to_string_lossy())?;
@@ -696,7 +708,7 @@ fn cmd_dismiss(
     topic: Option<String>,
     slot_key: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let resolved = resolve_cli_topic(store, topic)?;
+    let resolved = resolve_cli_write_topic(store, topic)?;
     let cwd = std::env::current_dir()?;
     store.ensure_topic_writable_for_cwd(&cwd, &resolved)?;
     let slot = store.dismiss_challenge(&resolved, slot_key)?;
@@ -714,7 +726,7 @@ fn cmd_note(
     body: Option<&str>,
     files: Vec<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let resolved = resolve_cli_topic(store, topic)?;
+    let resolved = resolve_cli_write_topic(store, topic)?;
     let cwd = std::env::current_dir()?;
     store.ensure_topic_writable_for_cwd(&cwd, &resolved)?;
     let touches: Vec<FileTouch> = files
@@ -865,7 +877,7 @@ fn cmd_unbind(
 }
 
 fn cmd_purge(store: &TopicStore, topic: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
-    let resolved = resolve_cli_topic(store, topic)?;
+    let resolved = resolve_cli_write_topic(store, topic)?;
     if store.purge_topic(&resolved)? {
         println!("Purged topic {resolved} and all its stored history.");
     } else {

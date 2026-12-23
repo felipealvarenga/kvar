@@ -305,6 +305,20 @@ impl TopicStore {
         Ok(())
     }
 
+    /// Topic that receives a write when the caller names none: the first writable subscription.
+    pub fn default_write_topic(&self, cwd: &Path) -> Result<Option<String>, TopicError> {
+        let mut read_only = None;
+        for sub in self.resolve_topics_for_cwd(cwd)? {
+            match sub.mode {
+                SubscriptionMode::ReadWrite => return Ok(Some(sub.topic)),
+                SubscriptionMode::ReadOnly => {
+                    read_only.get_or_insert(sub.topic);
+                }
+            }
+        }
+        read_only.map_or(Ok(None), |topic| Err(TopicError::ReadOnly(topic)))
+    }
+
     pub fn upsert_state(&self, req: &UpsertStateRequest<'_>) -> Result<StateSlot, TopicError> {
         let validated = validate_state_request(req)?;
         let branch = if req.cwd.is_empty() {
