@@ -155,6 +155,7 @@ fn without_quoted_blocks(prompt: &str) -> String {
     let mut kept = String::with_capacity(out.len());
     let mut fence: Option<&str> = None;
     let mut skipping_block = false;
+    let mut after_list = false;
     for line in out.lines() {
         let trimmed = line.trim();
         if let Some(open) = fence {
@@ -165,9 +166,16 @@ fn without_quoted_blocks(prompt: &str) -> String {
             fence = Some(open);
         } else if trimmed.is_empty() {
             skipping_block = false;
-        } else if skipping_block || line.starts_with([' ', '\t']) || starts_quote_or_list(trimmed) {
+        } else if skipping_block
+            || line.starts_with("    ")
+            || line.starts_with('\t')
+            || (after_list && line.starts_with(' '))
+            || starts_quote_or_list(trimmed)
+        {
             skipping_block = true;
+            after_list = true;
         } else {
+            after_list = false;
             kept.push_str(line);
         }
         kept.push('\n');
@@ -205,6 +213,26 @@ mod tests {
         ] {
             assert!(is_stated_by_user(prompt, value), "{value}");
         }
+    }
+
+    #[test]
+    fn leading_spaces_do_not_hide_a_typed_sentence() {
+        let value = "Use integer cents.";
+        for prompt in [
+            " Use integer cents.",
+            "ok.\n\n  Use integer cents.",
+            "<pasted_content id=\"a\">x</pasted_content id=\"a\"> Use integer cents.",
+        ] {
+            assert!(is_stated_by_user(prompt, value), "{prompt}");
+        }
+        assert!(!is_stated_by_user(
+            "Example:\n\n    Use integer cents.",
+            value
+        ));
+        assert!(!is_stated_by_user(
+            "Example.\n\n    Use integer cents.",
+            value
+        ));
     }
 
     #[test]

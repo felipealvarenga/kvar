@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
-use crate::topics::{FileTouch, PublishTurnRequest, TopicError, TopicStore};
+use crate::topics::{FileTouch, PublishTurnRequest, RuleOwner, TopicError, TopicStore};
 
 use self::parse::{
     extract_explicit_files_array, extract_tool_file_touches, is_git_commit_tool_call,
@@ -139,13 +139,19 @@ pub fn handle_hook_event(
             handle_claude_codex_pre_tool(store, harness, &payload)
         }
         (Harness::Claude | Harness::Codex, HookEvent::PostTool) => {
-            Ok(handle_post_tool(store, harness, &payload)?.map(|slot| {
+            Ok(handle_post_tool(store, harness, &payload)?.map(|owner| {
+                let message = match owner {
+                    RuleOwner::User(slot) => format!(
+                        "kvar saved {slot} as the user's own rule, because they typed it. Agents cannot overwrite it."
+                    ),
+                    RuleOwner::Agent(slot) => format!(
+                        "kvar saved {slot} as an agent rule, not the user's: it is not a whole sentence they typed in their last message. Other agents can change it. If you mention it, do not say it is protected or theirs."
+                    ),
+                };
                 json!({
                     "hookSpecificOutput": {
                         "hookEventName": "PostToolUse",
-                        "additionalContext": format!(
-                            "kvar saved {slot} as the user's own rule, because they typed it. Agents cannot overwrite it."
-                        )
+                        "additionalContext": message
                     }
                 })
                 .to_string()
@@ -377,7 +383,7 @@ fn handle_post_tool(
     store: &TopicStore,
     harness: Harness,
     payload: &Value,
-) -> Result<Option<String>, HookError> {
+) -> Result<Option<RuleOwner>, HookError> {
     let session_id = prefixed_session_id(harness, payload);
     if let Some((topic, seq)) =
         stamp_direct_mcp_write_receipt(store, harness, &session_id, payload)?
@@ -403,16 +409,19 @@ fn protect_rule_stated_by_user(
     payload: &Value,
     topic: &str,
     seq: i64,
-) -> Result<Option<String>, HookError> {
+) -> Result<Option<RuleOwner>, HookError> {
     let transcript = match harness {
         Harness::Claude => first_str(payload, &["transcript_path"]),
         // shortcut: these do not tell typed text from pasted or injected text, so their rules stay agent rules.
         Harness::Agy | Harness::Codex | Harness::Opencode => None,
     };
-    let Some(prompt) = transcript.and_then(|path| last_typed_prompt(Path::new(path))) else {
+    let Some(transcript) = transcript else {
         return Ok(None);
     };
-    Ok(store.protect_agent_rule(topic, seq, |value| is_stated_by_user(&prompt, value))?)
+    Ok(store.protect_agent_rule(topic, seq, |value| {
+        last_typed_prompt(Path::new(transcript))
+            .is_some_and(|prompt| is_stated_by_user(&prompt, value))
+    })?)
 }
 
 fn stamp_direct_mcp_write_receipt(

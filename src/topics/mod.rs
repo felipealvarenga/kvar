@@ -364,6 +364,13 @@ pub struct PublishTurnRequest<'a> {
     pub event_id: &'a str,
 }
 
+/// Who a freshly written `rule:*` slot belongs to, with its slot key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleOwner {
+    User(String),
+    Agent(String),
+}
+
 pub struct TopicStore {
     conn: Mutex<Connection>,
 }
@@ -891,12 +898,13 @@ impl TopicStore {
     }
 
     /// Turn the active agent rule written at `(topic, seq)` into a human rule if `is_users` accepts its value.
+    /// Returns `None` when that write did not set an agent rule.
     pub fn protect_agent_rule(
         &self,
         topic_raw: &str,
         seq: i64,
         is_users: impl FnOnce(&str) -> bool,
-    ) -> Result<Option<String>, TopicError> {
+    ) -> Result<Option<RuleOwner>, TopicError> {
         let topic = normalize_topic(topic_raw)?;
         let conn = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
         let rule: Option<(String, String)> = conn
@@ -912,14 +920,14 @@ impl TopicStore {
             return Ok(None);
         };
         if !is_users(&value) {
-            return Ok(None);
+            return Ok(Some(RuleOwner::Agent(slot_key)));
         }
         let updated = conn.execute(
             "UPDATE topic_state SET authority = 'human'
              WHERE topic = ?1 AND slot_key = ?2 AND updated_seq = ?3 AND authority = 'agent'",
             params![topic, slot_key, seq],
         )?;
-        Ok((updated > 0).then_some(slot_key))
+        Ok((updated > 0).then_some(RuleOwner::User(slot_key)))
     }
 
     pub fn bootstrap_snapshot(

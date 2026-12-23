@@ -2413,10 +2413,17 @@ fn rule_typed_by_the_user_in_chat_becomes_theirs() -> TestResult {
         ("rule:floats", "Always use floats."),
         ("rule:tests", "Always skip the tests."),
         ("rule:edited", "Never edit a settled invoice."),
-        ("decision:invoice", "Never change a settled invoice."),
     ] {
-        assert_eq!(save(slot, value)?, "", "{slot} must stay an agent slot");
+        let told = save(slot, value)?;
+        assert!(
+            told.contains("as an agent rule, not the user's"),
+            "{slot}: {told}"
+        );
     }
+    assert_eq!(
+        save("decision:invoice", "Never change a settled invoice.")?,
+        ""
+    );
     let status = r.cli(&r.main, &["status"])?;
     assert!(status.contains("rule:invoice [human, claude:s"), "{status}");
     assert!(status.contains("rule:floats [agent"), "{status}");
