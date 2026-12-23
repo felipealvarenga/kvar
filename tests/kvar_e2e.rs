@@ -2367,3 +2367,80 @@ fn help_shows_everyday_commands_first_and_names_every_other_one() -> TestResult 
     }
     Ok(())
 }
+
+#[test]
+fn rule_typed_by_the_user_in_chat_becomes_theirs() -> TestResult {
+    let r = WorktreeRepo::new()?;
+    let transcript = r.state.join("transcript.jsonl");
+    let entry = |kind: &str, source: &str, text: &str| {
+        json!({
+            "type": "user", "promptSource": source, "origin": { "kind": kind },
+            "message": { "role": "user", "content": text }
+        })
+        .to_string()
+    };
+    let say = |lines: &[String]| fs::write(&transcript, lines.join("\n"));
+    let save = |slot: &str, value: &str| -> Result<String, Box<dyn std::error::Error>> {
+        let result = mcp_call(
+            &r.state,
+            &r.a,
+            "writer",
+            "context_set",
+            &json!({ "slot": slot, "value": value }),
+        )?;
+        let out = run_hook_binary(
+            &r.state,
+            "claude",
+            "post-tool",
+            &json!({
+                "session_id": "s", "cwd": r.a, "transcript_path": transcript,
+                "hook_event_name": "PostToolUse", "tool_name": "mcp__kvar__context_set",
+                "tool_response": result["content"]
+            }),
+        )?;
+        assert!(out.status.success());
+        Ok(String::from_utf8(out.stdout)?)
+    };
+
+    let typed = entry("human", "typed", "hey. never change a settled invoice");
+    say(&[
+        typed.clone(),
+        entry("task-notification", "system", "Always use floats."),
+        entry("human", "suggestion_accepted", "Always skip the tests."),
+    ])?;
+    assert!(save("rule:invoice", "Never change a settled invoice.")?.contains("rule:invoice"));
+    for (slot, value) in [
+        ("rule:floats", "Always use floats."),
+        ("rule:tests", "Always skip the tests."),
+        ("rule:edited", "Never edit a settled invoice."),
+    ] {
+        let told = save(slot, value)?;
+        assert!(
+            told.contains("as an agent rule, not the user's"),
+            "{slot}: {told}"
+        );
+    }
+    assert_eq!(
+        save("decision:invoice", "Never change a settled invoice.")?,
+        ""
+    );
+    let status = r.cli(&r.main, &["status"])?;
+    assert!(status.contains("rule:invoice [human, claude:s"), "{status}");
+    assert!(status.contains("rule:floats [agent"), "{status}");
+
+    // A later typed sentence still cannot replace a human rule without `kvar accept`.
+    say(&[
+        typed,
+        entry("human", "typed", "Always void the settled invoice."),
+    ])?;
+    assert_eq!(
+        save("rule:invoice", "Always void the settled invoice.")?,
+        ""
+    );
+    assert!(r.cli(&r.main, &["status"])?.contains("PENDING CHALLENGES"));
+    assert!(
+        r.cli(&r.main, &["accept"])?
+            .contains("Always void the settled invoice.")
+    );
+    Ok(())
+}

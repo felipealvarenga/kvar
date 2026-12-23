@@ -1,5 +1,6 @@
 mod install;
 mod parse;
+mod user_words;
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -7,12 +8,13 @@ use std::process::{Command, Stdio};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
-use crate::topics::{FileTouch, PublishTurnRequest, TopicError, TopicStore};
+use crate::topics::{FileTouch, PublishTurnRequest, RuleOwner, TopicError, TopicStore};
 
 use self::parse::{
     extract_explicit_files_array, extract_tool_file_touches, is_git_commit_tool_call,
     parse_agy_transcript_last_turn, parse_claude_transcript_last_turn,
 };
+use self::user_words::{is_stated_by_user, last_typed_prompt};
 
 const MAX_STAGED_PATHS: usize = 256;
 
@@ -137,8 +139,23 @@ pub fn handle_hook_event(
             handle_claude_codex_pre_tool(store, harness, &payload)
         }
         (Harness::Claude | Harness::Codex, HookEvent::PostTool) => {
-            handle_post_tool(store, harness, &payload)?;
-            Ok(None)
+            Ok(handle_post_tool(store, harness, &payload)?.map(|owner| {
+                let message = match owner {
+                    RuleOwner::User(slot) => format!(
+                        "kvar saved {slot} as the user's own rule, because they typed it. Agents cannot overwrite it."
+                    ),
+                    RuleOwner::Agent(slot) => format!(
+                        "kvar saved {slot} as an agent rule, not the user's: it is not a whole sentence they typed in their last message. Other agents can change it. If you mention it, do not say it is protected or theirs."
+                    ),
+                };
+                json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUse",
+                        "additionalContext": message
+                    }
+                })
+                .to_string()
+            }))
         }
         (Harness::Claude | Harness::Codex, HookEvent::Stop) => {
             handle_claude_codex_stop(store, harness, &payload)?;
@@ -366,19 +383,45 @@ fn handle_post_tool(
     store: &TopicStore,
     harness: Harness,
     payload: &Value,
-) -> Result<(), HookError> {
+) -> Result<Option<RuleOwner>, HookError> {
     let session_id = prefixed_session_id(harness, payload);
-    stamp_direct_mcp_write_receipt(store, harness, &session_id, payload)?;
+    if let Some((topic, seq)) =
+        stamp_direct_mcp_write_receipt(store, harness, &session_id, payload)?
+    {
+        return protect_rule_stated_by_user(store, harness, payload, &topic, seq);
+    }
     let Some(cwd) = extract_cwd(payload) else {
-        return Ok(());
+        return Ok(None);
     };
     let touches = extract_tool_file_touches(harness, payload, &cwd);
     if touches.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let subs = store.resolve_topics_for_cwd(Path::new(&cwd))?;
     store.record_file_touches(&subs, &session_id, harness.as_str(), &cwd, &touches)?;
-    Ok(())
+    Ok(None)
+}
+
+/// Give a rule human authority when it repeats, word for word, what the user typed in their last message.
+fn protect_rule_stated_by_user(
+    store: &TopicStore,
+    harness: Harness,
+    payload: &Value,
+    topic: &str,
+    seq: i64,
+) -> Result<Option<RuleOwner>, HookError> {
+    let transcript = match harness {
+        Harness::Claude => first_str(payload, &["transcript_path"]),
+        // shortcut: these do not tell typed text from pasted or injected text, so their rules stay agent rules.
+        Harness::Agy | Harness::Codex | Harness::Opencode => None,
+    };
+    let Some(transcript) = transcript else {
+        return Ok(None);
+    };
+    Ok(store.protect_agent_rule(topic, seq, |value| {
+        last_typed_prompt(Path::new(transcript))
+            .is_some_and(|prompt| is_stated_by_user(&prompt, value))
+    })?)
 }
 
 fn stamp_direct_mcp_write_receipt(
@@ -386,7 +429,7 @@ fn stamp_direct_mcp_write_receipt(
     harness: Harness,
     session_id: &str,
     payload: &Value,
-) -> Result<(), HookError> {
+) -> Result<Option<(String, i64)>, HookError> {
     let (tool_name, raw_output) = match harness {
         Harness::Agy => {
             let tc = payload.get("toolCall");
@@ -416,15 +459,13 @@ fn stamp_direct_mcp_write_receipt(
 
     let lower = tool_name.to_ascii_lowercase();
     if !(lower.ends_with("context_set") || lower.ends_with("context_post")) {
-        return Ok(());
+        return Ok(None);
     }
-    let Some(output) = raw_output else {
-        return Ok(());
+    let Some((topic, seq)) = raw_output.and_then(extract_top_level_receipt) else {
+        return Ok(None);
     };
-    if let Some((topic, seq)) = extract_top_level_receipt(output) {
-        let _ = store.stamp_entry_author(&topic, seq, session_id, harness.as_str())?;
-    }
-    Ok(())
+    let stamped = store.stamp_entry_author(&topic, seq, session_id, harness.as_str())?;
+    Ok(stamped.then_some((topic, seq)))
 }
 
 fn extract_top_level_receipt(val: &Value) -> Option<(String, i64)> {

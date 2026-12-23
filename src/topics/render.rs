@@ -24,6 +24,7 @@ pub(super) fn combine_poll_sections(
             "\n\nPROTOCOL\n\
              - Call context_set(slot, value, reason?) for goal, rule:<k>, decision:<k>, dead_end:<k>, or blocked:<k> changes.\n\
              - Write one short active-voice sentence (20 words max). Put conditions first. Name exact files or symbols.\n\
+             - When the user states a lasting rule, save their whole sentence as rule:<k> exactly as typed; kvar protects it as theirs if they typed it, not if they pasted it.\n\
              - Human-set slots cannot be overwritten by agents; context_set records a challenge for human review.\n\
              - Call context_read(seq, topic?) for full text and context_search(query, topic?) for older turns.",
         );
