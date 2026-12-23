@@ -4,6 +4,10 @@ on:
   push:
     tags:
       - "v*"
+  # Build without publishing when this workflow changes.
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
 
 permissions:
   contents: read
@@ -25,10 +29,11 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             musl: true
-          - os: macos-latest
+          # Cross-compiled and untested: GitHub's arm64 Macs are often unavailable for hours.
+          - os: ubuntu-24.04
             target: aarch64-apple-darwin
             musl: false
-          - os: macos-latest
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             musl: false
     steps:
@@ -46,8 +51,15 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
+      - name: Install the macOS cross-compiler
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install --quiet cargo-zigbuild==0.25.1 ziglang==0.17.1
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+
       - name: Run tests
-        if: matrix.target != 'x86_64-apple-darwin'
+        if: matrix.target != 'aarch64-apple-darwin'
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
@@ -55,9 +67,11 @@ jobs:
 
       - name: Build release binary
         env:
+          CARGO_BUILD: ${{ matrix.target == 'aarch64-apple-darwin' && 'zigbuild' || 'build' }}
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo $CARGO_BUILD --release --locked --target ${{ matrix.target }}
 
       - name: Verify static Linux binary
         if: matrix.musl
@@ -72,7 +86,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          pkg="kvar-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          pkg="kvar-${GITHUB_REF_NAME//\//-}-${{ matrix.target }}"
           mkdir -p "dist/${pkg}"
           cp "target/${{ matrix.target }}/release/kvar" "dist/${pkg}/"
           cp README.md LICENSE "dist/${pkg}/"
@@ -85,6 +99,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
+    if: github.event_name == 'push'
     needs: build
     runs-on: ubuntu-latest
     permissions:
