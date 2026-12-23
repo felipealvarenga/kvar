@@ -757,10 +757,15 @@ fn resolve_challenge(
         several => {
             let list: Vec<String> = several
                 .iter()
-                .map(|c| format!("  {}: {} -> {}", c.slot_key, c.value, c.challenge))
+                .map(|c| {
+                    format!(
+                        "  -t {} {}: {} -> {}",
+                        c.topic, c.slot_key, c.value, c.challenge
+                    )
+                })
                 .collect();
             Err(format!(
-                "several challenges are pending; name one:\n{}",
+                "several challenges are pending; pass one as shown before the colon:\n{}",
                 list.join("\n")
             )
             .into())

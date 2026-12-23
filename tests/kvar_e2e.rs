@@ -2308,6 +2308,34 @@ fn accept_and_dismiss_need_no_name_when_one_challenge_is_pending() -> TestResult
 }
 
 #[test]
+fn pending_challenge_list_tells_same_named_slots_apart() -> TestResult {
+    let r = WorktreeRepo::new()?;
+    r.cli(&r.main, &["bind", "x", "y"])?;
+    for topic in ["x", "y"] {
+        r.cli(&r.main, &["set", "-t", topic, "goal", "Ship it."])?;
+        set_agent_rule(
+            &r.store,
+            topic,
+            "goal",
+            &format!("Later in {topic}."),
+            "claude:w",
+        )?;
+    }
+    let several = run_kvar(&r.state, &r.main, &["accept"])?;
+    let message = String::from_utf8_lossy(&several.stderr);
+    for topic in ["x", "y"] {
+        assert!(message.contains(&format!("-t {topic} goal")), "{message}");
+    }
+    r.cli(&r.main, &["accept", "-t", "y", "goal"])?;
+    assert!(
+        r.cli(&r.main, &["status", "-t", "y"])?
+            .contains("Later in y.")
+    );
+    assert!(r.cli(&r.main, &["accept"])?.contains("Later in x."));
+    Ok(())
+}
+
+#[test]
 fn help_shows_everyday_commands_first_and_names_every_other_one() -> TestResult {
     let tmp = TempDir::new()?;
     let out = run_kvar(tmp.path(), tmp.path(), &["--help"])?;
