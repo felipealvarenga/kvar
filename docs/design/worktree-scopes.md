@@ -45,9 +45,9 @@ A linked worktree sees its own work, plus the rules the main checkout sees.
 | Linked worktree | Its own topic, then every topic of the main checkout as rules only |
 | Linked worktree with its own binding | Its bound topics, then every topic of the main checkout as rules only |
 
-The main checkout is the parent of the common `.git` directory. In a bare repo it is the Git directory itself, so its worktrees use the repo topic for rules unless a binding covers that directory. The result does not depend on where the worktree is on disk.
+The main checkout is the parent of the common `.git` directory. In a bare repo not named `.git`, it is the Git directory itself, so its worktrees use the repo topic for rules unless a binding covers that directory. The result does not depend on where the worktree is on disk.
 
-A worktree's own binding is one set at or below its root. A binding on a parent directory reaches it only through the main checkout, as rules. It cannot merge the worktrees nested under it, such as `.claude/worktrees/*`. A topic that appears twice keeps its full entry.
+A worktree's own binding is one set at or below its root. A binding on a parent directory reaches it only through the main checkout, as rules. It cannot merge the worktrees nested under it, such as `.claude/worktrees/*`. A topic that appears twice keeps its full entry, and is `ro` if either checkout binds it `ro`.
 
 `TopicSubscription` gains a `view`: `All` or `Rules`. It is computed, never stored. The existing `mode` keeps its meaning, so a topic bound `ro` in the main checkout is still `ro` in every worktree.
 
@@ -64,9 +64,9 @@ An explicit topic wins, except that a rule sent to a `wt-` topic goes to the rul
 
 ### Reading
 
-With no explicit topic, `kvar status` and `context_sync` render every subscription, not only the first. Otherwise MCP-only clients in a worktree would lose the repo's rules. `kvar status --json` keeps its shape: the first topic, with the repo's rules added to `state`.
+With no explicit topic, `kvar status` and `context_sync` render every subscription, not only the first. Otherwise MCP-only clients in a worktree would lose the repo's rules. `kvar status --json` keeps its shape: the first topic, with the rules of the other visible topics added to `state`.
 
-The `Rules` view loads active `rule` slots and their pending challenges. Deltas and guards see only `rule:*` entries, so a changed rule still holds back the next commit in every worktree. Its "more updates" line omits the `context_read` hint, which would return unfiltered entries. The rest arrives on the next prompt.
+The `Rules` view loads active `rule` slots and their pending challenges. Deltas and guards see only `rule:*` entries, so a changed rule still holds back the next commit in every worktree. Its "more updates" line omits the `context_read` hint, which would return unfiltered entries. The rest arrives on the next prompt. Rules are delivered before the worktree's own updates, so a busy feed cannot crowd them out of the budget.
 
 `context_search` without a topic stays global, as documented. Each hit names its topic.
 

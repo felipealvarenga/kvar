@@ -165,8 +165,15 @@ pub(super) struct LinkedWorktree {
     pub(super) main_dir: PathBuf,
 }
 
-pub(super) fn worktree_topic_prefix(repo_topic: &str) -> String {
-    format!("{repo_topic}/wt-")
+/// Whether a topic has the generated `<repo>/wt-<name>-<6hex>` form, unlike a manual `<repo>/wt-notes`.
+pub(super) fn is_worktree_topic(repo_topic: &str, topic: &str) -> bool {
+    topic
+        .strip_prefix(repo_topic)
+        .and_then(|rest| rest.strip_prefix("/wt-"))
+        .and_then(|rest| rest.rsplit_once('-'))
+        .is_some_and(|(_, hash)| {
+            hash.len() == 6 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
 }
 
 pub(super) fn detect_checkout(cwd: &Path) -> Option<Checkout> {
@@ -208,8 +215,7 @@ fn worktree_topic(repo_topic: &str, git_dir: &Path) -> Option<String> {
         .take(MAX_WORKTREE_SLUG_CHARS)
         .collect();
     let hash = short_hash(&format!("{}\n{created_nanos}", git_dir.to_string_lossy()));
-    let prefix = worktree_topic_prefix(repo_topic);
-    normalize_topic(&format!("{prefix}{slug}-{hash}")).ok()
+    normalize_topic(&format!("{repo_topic}/wt-{slug}-{hash}")).ok()
 }
 
 fn slug_or(raw: &str, fallback: &str) -> String {

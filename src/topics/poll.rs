@@ -212,7 +212,7 @@ fn load_cursor_tx(
     )
 }
 
-/// Rules this session saw active from a worktree and that ended since. A bootstrap lists only active slots.
+/// Rules that ended since this session saw them, in a worktree or a guard. A bootstrap lists only active slots.
 fn render_ended_rules_tx(
     conn: &Connection,
     topic: &str,
@@ -255,10 +255,7 @@ fn plan_bootstrap_tx(
         ctx.user_prompt,
         ctx.now,
     )?;
-    let ended_rules = match sub.view {
-        SubscriptionView::All => render_ended_rules_tx(conn, topic, ctx.session_id)?,
-        SubscriptionView::Rules => String::new(),
-    };
+    let ended_rules = render_ended_rules_tx(conn, topic, ctx.session_id)?;
     let acks = conflict_acks(&packet.conflicts);
     let commit = PromptCommit {
         topic: topic.to_string(),
@@ -340,7 +337,11 @@ fn plan_delta_tx(
         return Ok(SingleTopicPlan::None(Some(commit)));
     }
 
-    let active_siblings = load_active_siblings_tx(conn, topic, ctx.session_id, ctx.now)?;
+    let active_siblings = if view.rules_only() {
+        Vec::new()
+    } else {
+        load_active_siblings_tx(conn, topic, ctx.session_id, ctx.now)?
+    };
     let to_seq = if has_more_unfetched {
         window.last().map_or(last_seen_seq, |e| e.seq)
     } else {
@@ -357,7 +358,10 @@ fn plan_delta_tx(
         has_more_unfetched,
         active_siblings,
     };
-    let (rendered, delivered_seq) = render_delta_budgeted(&plan, delta_budget, ctx.now);
+    let Some((rendered, delivered_seq)) = render_delta_budgeted(&plan, delta_budget, ctx.now)
+    else {
+        return Ok(SingleTopicPlan::None(None));
+    };
     let commit = PromptCommit {
         topic: topic.to_string(),
         cursor_key: view.cursor_key(topic),

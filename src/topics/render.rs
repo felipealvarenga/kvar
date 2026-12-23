@@ -5,9 +5,9 @@ use crate::db::truncate_utf8;
 use super::poll::{ChallengeNotice, DeltaItem, DeltaPlan, DriftWarning, InvalidatedSlot};
 use super::{
     ACTIVE_EDIT_WINDOW_SECS, BootstrapPacket, FileConflict, MAX_BOOTSTRAP_EXTRAS_BYTES,
-    MAX_DELTA_ITEM_PREVIEW_BYTES, MAX_DELTA_TURN_PREVIEW_BYTES, MAX_FULL_BODY_BYTES,
-    MAX_RECALLED_PREVIEW_BYTES, MAX_TURN_SUMMARY_BYTES, SessionPresence, StateSlot,
-    SubscriptionMode, SubscriptionView, TopicEntry, TopicSearchHit,
+    MAX_DELTA_BYTES, MAX_DELTA_ITEM_PREVIEW_BYTES, MAX_DELTA_TURN_PREVIEW_BYTES,
+    MAX_FULL_BODY_BYTES, MAX_RECALLED_PREVIEW_BYTES, MAX_TURN_SUMMARY_BYTES, SessionPresence,
+    StateSlot, SubscriptionMode, SubscriptionView, TopicEntry, TopicSearchHit,
 };
 
 pub(super) fn combine_poll_sections(
@@ -262,7 +262,12 @@ fn append_recent_section(out: &mut String, topic: &str, recent: &[TopicEntry]) {
     }
 }
 
-pub(super) fn render_delta_budgeted(plan: &DeltaPlan, budget: usize, now: i64) -> (String, i64) {
+/// Render what fits and the last entry it covers, or `None` to leave the whole topic for the next prompt.
+pub(super) fn render_delta_budgeted(
+    plan: &DeltaPlan,
+    budget: usize,
+    now: i64,
+) -> Option<(String, i64)> {
     let mut out = String::new();
     append_conflicts_section(&mut out, &plan.conflicts, now, "editing");
 
@@ -276,8 +281,13 @@ pub(super) fn render_delta_budgeted(plan: &DeltaPlan, budget: usize, now: i64) -
 
     for (idx, sourced) in plan.items.iter().enumerate() {
         let preview_cost = estimate_delta_item_bytes(&sourced.item);
-        if idx > 0 && used_bytes + preview_cost > budget {
-            break;
+        if used_bytes + preview_cost > budget {
+            if idx == 0 && budget < MAX_DELTA_BYTES {
+                return None;
+            }
+            if idx > 0 {
+                break;
+            }
         }
         used_bytes += preview_cost;
         admitted_count += 1;
@@ -331,7 +341,7 @@ pub(super) fn render_delta_budgeted(plan: &DeltaPlan, budget: usize, now: i64) -
         append_delta_working_section(&mut body, &plan.active_siblings, now);
     }
 
-    (body.trim_end().to_string(), delivered_seq)
+    Some((body.trim_end().to_string(), delivered_seq))
 }
 
 fn estimate_delta_item_bytes(item: &DeltaItem) -> usize {

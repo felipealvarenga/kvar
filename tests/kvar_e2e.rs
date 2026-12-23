@@ -2177,3 +2177,103 @@ fn claude_hook_sends_mcp_writes_to_the_worktree_the_session_moved_into() -> Test
     }
     Ok(())
 }
+
+#[test]
+fn manually_named_topics_are_not_mistaken_for_worktree_topics() -> TestResult {
+    let r = WorktreeRepo::new()?;
+    let named = format!(
+        "{}/wt-archive",
+        infer_auto_topic(&r.main).ok_or("expected a topic")?
+    );
+    r.cli(&r.main, &["set", "goal", "MAIN_GOAL"])?;
+    r.cli(&r.main, &["set", "-t", &named, "rule:x", "PRIVATE"])?;
+    assert!(!r.cli(&r.main, &["status"])?.contains("PRIVATE"));
+    r.cli(&r.main, &["purge"])?;
+    assert!(
+        r.cli(&r.main, &["status", "-t", &named])?
+            .contains("PRIVATE")
+    );
+    Ok(())
+}
+
+#[test]
+fn read_only_in_either_checkout_wins_when_bindings_overlap() -> TestResult {
+    let r = WorktreeRepo::new()?;
+    r.cli(&r.main, &["bind", "x:ro", "y"])?;
+    r.cli(&r.a, &["bind", "x", "y:ro"])?;
+    for args in [
+        &["set", "rule:r", "v"][..],
+        &["set", "goal", "v"],
+        &["set", "-t", "x", "rule:r", "v"],
+        &["set", "-t", "y", "rule:r", "v"],
+        &["purge"],
+    ] {
+        let out = run_kvar(&r.state, &r.a, args)?;
+        assert!(!out.status.success(), "{args:?} must be refused");
+    }
+    Ok(())
+}
+
+#[test]
+fn rule_seen_only_in_a_guard_is_reported_when_it_ends() -> TestResult {
+    let r = WorktreeRepo::new()?;
+    r.cli(&r.main, &["set", "rule:x", "Old."])?;
+    assert!(r.commit_guard(&r.a, "claude:s")?.contains("rule:x"));
+    r.cli(&r.main, &["set", "rule:x", "Old.", "--status", "resolved"])?;
+    assert!(r.prompt(&r.a, "claude:s")?.contains("rule:x [resolved]"));
+    Ok(())
+}
+
+#[test]
+fn json_status_includes_rules_from_every_visible_topic() -> TestResult {
+    let r = WorktreeRepo::new()?;
+    r.cli(&r.main, &["bind", "y"])?;
+    r.cli(&r.a, &["bind", "x", "y"])?;
+    r.cli(&r.main, &["set", "rule:x", "SHARED"])?;
+    assert!(r.cli(&r.a, &["status", "--json"])?.contains("SHARED"));
+    Ok(())
+}
+
+#[test]
+fn worktree_deltas_stay_in_budget_and_hide_main_checkout_activity() -> TestResult {
+    let r = WorktreeRepo::new()?;
+    r.cli(&r.a, &["set", "goal", "GOAL_A"])?;
+    r.cli(&r.main, &["set", "rule:x", "Start."])?;
+    r.prompt(&r.a, "claude:s")?;
+    r.store.record_file_touches(
+        &r.store.resolve_topics_for_cwd(&r.main)?,
+        "claude:m",
+        "claude",
+        &r.main.to_string_lossy(),
+        &[FileTouch {
+            path: "only.rs".into(),
+            op: "edit".into(),
+        }],
+    )?;
+    let long = "z".repeat(240);
+    for i in 1..=8 {
+        r.agent_set(
+            &r.a,
+            &format!("decision:d{i}"),
+            &format!("D{i}_ {long}"),
+            "claude:w",
+        )?;
+    }
+    r.agent_set(&r.main, "rule:x", &format!("NEW_RULE {long}"), "claude:w")?;
+
+    let mut delivered = String::new();
+    for _ in 0..10 {
+        let delta = r.prompt(&r.a, "claude:s")?;
+        assert!(delta.len() <= 2_400, "{} bytes", delta.len());
+        assert!(!delta.contains("only.rs"), "{delta}");
+        delivered.push_str(&delta);
+    }
+    assert!(delivered.contains("NEW_RULE"));
+    for i in 1..=8 {
+        assert!(
+            delivered.contains(&format!("D{i}_")),
+            "decision {i} missing"
+        );
+    }
+    Ok(())
+}

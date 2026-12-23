@@ -28,7 +28,7 @@ use self::render::{
 };
 use self::resolve::{
     Checkout, canonical_dir_string, detect_checkout, detect_checkout_root_string,
-    detect_git_branch, normalize_slot_status, worktree_topic_prefix,
+    detect_git_branch, is_worktree_topic, normalize_slot_status,
 };
 use self::store::{
     EntryRow, FileHashResult, PrecomputedFileTouch, SessionTouch, SlotChallengeWrite, StateWrite,
@@ -418,7 +418,7 @@ impl TopicStore {
             let in_worktree_topic = subs
                 .repo_topic
                 .as_deref()
-                .is_some_and(|repo| topic.starts_with(&worktree_topic_prefix(repo)));
+                .is_some_and(|repo| is_worktree_topic(repo, &topic));
             if !(is_rule && in_worktree_topic) {
                 self.ensure_topic_writable_for_cwd(cwd, &topic)?;
                 return Ok(Some(topic));
@@ -742,7 +742,9 @@ impl TopicStore {
         let mut commits = Vec::new();
         let mut remaining_delta_budget = MAX_DELTA_BYTES;
 
-        for sub in topics {
+        // Rules go first, so a busy worktree feed cannot crowd them out of the budget.
+        let (rules, rest): (Vec<_>, Vec<_>) = topics.iter().partition(|s| s.view.rules_only());
+        for sub in rules.into_iter().chain(rest) {
             match plan_single_topic_tx(&read_tx, sub, &ctx, remaining_delta_budget)? {
                 SingleTopicPlan::None(commit) => {
                     if let Some(c) = commit {
@@ -960,16 +962,15 @@ impl TopicStore {
         Ok((!sections.is_empty()).then(|| sections.join("\n\n")))
     }
 
-    /// Snapshot of a directory's first topic, with the repo's rules added to its state.
+    /// Snapshot of a directory's first topic, with the rules of its other visible topics added to its state.
     pub fn visible_snapshot(&self, cwd: &Path) -> Result<Option<BootstrapPacket>, TopicError> {
         let mut packets = self.visible_packets(cwd, None)?.into_iter();
         let Some((_, mut first)) = packets.next() else {
             return Ok(None);
         };
-        for (sub, packet) in packets {
-            if sub.view.rules_only() {
-                first.state.extend(packet.state);
-            }
+        for (_, packet) in packets {
+            let rules = packet.state.into_iter().filter(|slot| slot.kind == "rule");
+            first.state.extend(rules);
         }
         Ok(Some(first))
     }
@@ -1097,9 +1098,8 @@ impl TopicStore {
         if !subs.main.is_empty() || subs.repo_topic.as_deref() != Some(topic) {
             return Ok(Vec::new());
         }
-        let prefix = worktree_topic_prefix(topic);
         let mut topics = self.list_topics(true)?;
-        topics.retain(|t| t.name.starts_with(&prefix));
+        topics.retain(|t| is_worktree_topic(topic, &t.name));
         Ok(topics.into_iter().map(|t| t.name).collect())
     }
 
@@ -1203,7 +1203,7 @@ impl TopicStore {
                 bound
             }
         };
-        let (own, main) = match linked {
+        let (mut own, mut main) = match linked {
             None => {
                 let bound = self.lookup_bound_topics(cwd, None)?;
                 (or_auto(bound, &repo_topic), Vec::new())
@@ -1214,6 +1214,14 @@ impl TopicStore {
                 (or_auto(bound, &wt.topic), or_auto(main_bound, &repo_topic))
             }
         };
+        for a in &mut own {
+            for b in main.iter_mut().filter(|b| b.topic == a.topic) {
+                if a.mode != b.mode {
+                    a.mode = SubscriptionMode::ReadOnly;
+                    b.mode = SubscriptionMode::ReadOnly;
+                }
+            }
+        }
         Ok(CheckoutSubscriptions {
             own,
             main,
