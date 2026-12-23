@@ -261,7 +261,7 @@ fn install_hooks(
             strip_kvar_claude_style(hooks);
             let (pre_matcher, post_matcher) = if harness == Harness::Claude {
                 (
-                    "Edit|Write|MultiEdit|NotebookEdit|Bash",
+                    "Edit|Write|MultiEdit|NotebookEdit|Bash|mcp__kvar__context_.*",
                     "Read|Edit|Write|MultiEdit|NotebookEdit|mcp__.*context_set|mcp__.*context_post",
                 )
             } else {

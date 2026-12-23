@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
-use crate::topics::{FileTouch, PublishTurnRequest, SubscriptionMode, TopicError, TopicStore};
+use crate::topics::{FileTouch, PublishTurnRequest, TopicError, TopicStore};
 
 use self::parse::{
     extract_explicit_files_array, extract_tool_file_touches, is_git_commit_tool_call,
@@ -226,6 +226,36 @@ fn handle_opencode_prompt(
         None => Ok(Some("{}".to_string())),
         Some(text) => Ok(Some(json!({ "additionalContext": text }).to_string())),
     }
+}
+
+/// Fill in the session's directory on a Claude kvar call. The MCP server keeps the directory Claude started in,
+/// while the session may have moved into a worktree. Claude still applies its normal permission rules.
+pub fn fill_session_dir(harness: Harness, stdin_raw: &str) -> Option<String> {
+    match harness {
+        Harness::Claude => {}
+        // These harnesses run hooks and the MCP server in the same directory.
+        Harness::Agy | Harness::Codex | Harness::Opencode => return None,
+    }
+    let payload: Value = serde_json::from_str(stdin_raw).ok()?;
+    let tool = payload.get("tool_name")?.as_str()?;
+    if !matches!(
+        tool.strip_prefix("mcp__kvar__")?,
+        "context_set" | "context_post" | "context_sync" | "context_read" | "context_list"
+    ) {
+        return None;
+    }
+    let cwd = first_str(&payload, &["cwd"])?;
+    let mut input = payload.get("tool_input")?.as_object()?.clone();
+    if input.get("cwd").is_some_and(|v| !v.is_null()) {
+        return None;
+    }
+    input.insert("cwd".to_string(), json!(cwd));
+    Some(
+        json!({
+            "hookSpecificOutput": { "hookEventName": "PreToolUse", "updatedInput": input }
+        })
+        .to_string(),
+    )
 }
 
 /// Report whether a pre-tool payload is neither an edit nor a `git commit`, so the hook can skip opening the store.
@@ -610,7 +640,7 @@ fn publish_to_rw_topics(
         return Ok(());
     }
     for sub in subs {
-        if sub.mode == SubscriptionMode::ReadOnly {
+        if !sub.records_activity() {
             continue;
         }
         let _ = store.publish_turn(&PublishTurnRequest {

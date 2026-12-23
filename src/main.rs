@@ -8,12 +8,13 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use kvar::hooks::{
     ConnectOptions, Harness, HookEvent, InstallScope, connect_harnesses,
-    default_fail_open_response, diagnose_harnesses, disconnect_harnesses, handle_hook_event,
-    pre_tool_needs_no_guard,
+    default_fail_open_response, diagnose_harnesses, disconnect_harnesses, fill_session_dir,
+    handle_hook_event, pre_tool_needs_no_guard,
 };
 use kvar::mcp::serve_stdio;
 use kvar::topics::{
-    FileTouch, PublishTurnRequest, StateAuthority, SubscriptionMode, TopicStore, UpsertStateRequest,
+    FileTouch, PublishTurnRequest, StateAuthority, SubscriptionMode, SubscriptionView, TopicStore,
+    UpsertStateRequest,
 };
 use kvar::update::{UpdateOutcome, check_for_update, run_update};
 
@@ -104,7 +105,7 @@ enum Command {
 
     /// Show live compacted context (state, challenges, active siblings, recent turns).
     Status {
-        /// Topic name (defaults to current directory repo topic).
+        /// Topic name (defaults to the current directory's topic).
         #[arg(long, short = 't')]
         topic: Option<String>,
         /// Continuously refresh every second when topic output changes.
@@ -121,7 +122,7 @@ enum Command {
         slot: String,
         /// Concise active-voice statement.
         value: String,
-        /// Topic name (defaults to current directory repo topic).
+        /// Topic name (defaults to the current directory's topic).
         #[arg(long, short = 't')]
         topic: Option<String>,
         /// Lifecycle status: `active` or `resolved`.
@@ -136,7 +137,7 @@ enum Command {
     Accept {
         /// Slot id (e.g. `rule:currency` or `goal`).
         slot: String,
-        /// Topic name (defaults to current directory repo topic).
+        /// Topic name (defaults to the current directory's topic).
         #[arg(long, short = 't')]
         topic: Option<String>,
     },
@@ -145,7 +146,7 @@ enum Command {
     Dismiss {
         /// Slot id (e.g. `rule:currency` or `goal`).
         slot: String,
-        /// Topic name (defaults to current directory repo topic).
+        /// Topic name (defaults to the current directory's topic).
         #[arg(long, short = 't')]
         topic: Option<String>,
     },
@@ -157,7 +158,7 @@ enum Command {
         body: Option<String>,
         #[arg(long = "file")]
         files: Vec<String>,
-        /// Topic name (defaults to current directory repo topic).
+        /// Topic name (defaults to the current directory's topic).
         #[arg(long, short = 't')]
         topic: Option<String>,
     },
@@ -173,7 +174,7 @@ enum Command {
     /// Read a full entry body by sequence number, or tail entries after `--since`.
     Read {
         seq: Option<i64>,
-        /// Topic name (defaults to current directory repo topic).
+        /// Topic name (defaults to the current directory's topic).
         #[arg(long, short = 't')]
         topic: Option<String>,
         #[arg(long, default_value_t = 0)]
@@ -215,7 +216,7 @@ enum Command {
 
     /// Permanently delete a topic and all its stored turns, state, and bindings.
     Purge {
-        /// Topic name (defaults to current directory repo topic).
+        /// Topic name (defaults to the current directory's topic).
         #[arg(long, short = 't')]
         topic: Option<String>,
     },
@@ -351,15 +352,22 @@ fn run_topic_cmd(db_path: &Path, command: Command) -> Result<(), Box<dyn std::er
             topic,
             status,
             reason,
-        } => cmd_set(&store, topic, &slot, &value, &status, reason.as_deref()),
-        Command::Accept { slot, topic } => cmd_accept(&store, topic, &slot),
-        Command::Dismiss { slot, topic } => cmd_dismiss(&store, topic, &slot),
+        } => cmd_set(
+            &store,
+            topic.as_deref(),
+            &slot,
+            &value,
+            &status,
+            reason.as_deref(),
+        ),
+        Command::Accept { slot, topic } => cmd_accept(&store, topic.as_deref(), &slot),
+        Command::Dismiss { slot, topic } => cmd_dismiss(&store, topic.as_deref(), &slot),
         Command::Note {
             summary,
             body,
             files,
             topic,
-        } => cmd_note(&store, topic, &summary, body.as_deref(), files),
+        } => cmd_note(&store, topic.as_deref(), &summary, body.as_deref(), files),
         Command::Ls { all, json } => cmd_ls(&store, all, json),
         Command::Read {
             seq,
@@ -401,6 +409,13 @@ fn handle_hook_cmd(db_path: &Path, harness_raw: &str, event_raw: &str) {
     let _ = io::stdin()
         .take(MAX_HOOK_STDIN_BYTES)
         .read_to_string(&mut stdin_raw);
+
+    if ev == HookEvent::PreTool
+        && let Some(rewrite) = fill_session_dir(h, &stdin_raw)
+    {
+        println!("{rewrite}");
+        return;
+    }
 
     if ev == HookEvent::PreTool && pre_tool_needs_no_guard(h, &stdin_raw) {
         if let Some(fallback) = default_fail_open_response(Some(h), Some(ev)) {
@@ -522,7 +537,10 @@ fn cmd_doctor(
     } else {
         let rendered: Vec<String> = subs
             .iter()
-            .map(|s| format!("{} ({})", s.topic, s.mode.as_str()))
+            .map(|s| match s.view {
+                SubscriptionView::All => format!("{} ({})", s.topic, s.mode.as_str()),
+                SubscriptionView::Rules => format!("{} (rules, {})", s.topic, s.mode.as_str()),
+            })
             .collect();
         println!("Topics:    {}", rendered.join(", "));
     }
@@ -614,14 +632,12 @@ fn resolve_cli_topic(
 
 fn resolve_cli_write_topic(
     store: &TopicStore,
-    explicit: Option<String>,
+    explicit: Option<&str>,
+    slot: Option<&str>,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    match explicit {
-        Some(t) if !t.trim().is_empty() => Ok(t),
-        _ => store
-            .default_write_topic(&std::env::current_dir()?)?
-            .ok_or_else(|| NO_INFERRED_TOPIC.into()),
-    }
+    store
+        .resolve_write_topic(&std::env::current_dir()?, explicit, slot)?
+        .ok_or_else(|| NO_INFERRED_TOPIC.into())
 }
 
 fn cmd_status(
@@ -630,25 +646,32 @@ fn cmd_status(
     watch: bool,
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let resolved = resolve_cli_topic(store, topic)?;
-    if !watch {
+    let cwd = std::env::current_dir()?;
+    let explicit = topic.filter(|t| !t.trim().is_empty());
+    let render = || -> Result<String, Box<dyn std::error::Error>> {
         if json {
-            let packet = store.bootstrap_snapshot(&resolved, None)?;
-            println!("{}", serde_json::to_string_pretty(&packet)?);
-        } else {
-            println!("{}", store.render_topic_markdown(&resolved, None)?);
+            let packet = match &explicit {
+                Some(t) => Some(store.bootstrap_snapshot(t, None)?),
+                None => store.visible_snapshot(&cwd)?,
+            };
+            return Ok(serde_json::to_string_pretty(
+                &packet.ok_or(NO_INFERRED_TOPIC)?,
+            )?);
         }
+        let markdown = match &explicit {
+            Some(t) => Some(store.render_topic_markdown(t, None)?),
+            None => store.render_visible_markdown(&cwd, None)?,
+        };
+        Ok(markdown.ok_or(NO_INFERRED_TOPIC)?)
+    };
+    if !watch {
+        println!("{}", render()?);
         return Ok(());
     }
 
     let mut last = String::new();
     loop {
-        let rendered = if json {
-            let packet = store.bootstrap_snapshot(&resolved, None)?;
-            serde_json::to_string_pretty(&packet)?
-        } else {
-            store.render_topic_markdown(&resolved, None)?
-        };
+        let rendered = render()?;
         if rendered != last {
             println!("\x1b[2J\x1b[H{rendered}");
             let _ = io::stdout().flush();
@@ -660,15 +683,14 @@ fn cmd_status(
 
 fn cmd_set(
     store: &TopicStore,
-    topic: Option<String>,
+    topic: Option<&str>,
     slot_id: &str,
     value: &str,
     status: &str,
     reason: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let resolved = resolve_cli_write_topic(store, topic)?;
+    let resolved = resolve_cli_write_topic(store, topic, Some(slot_id))?;
     let cwd = std::env::current_dir()?;
-    store.ensure_topic_writable_for_cwd(&cwd, &resolved)?;
     let slot = store.upsert_state(&UpsertStateRequest {
         topic: &resolved,
         slot: slot_id,
@@ -689,12 +711,11 @@ fn cmd_set(
 
 fn cmd_accept(
     store: &TopicStore,
-    topic: Option<String>,
+    topic: Option<&str>,
     slot_key: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let resolved = resolve_cli_write_topic(store, topic)?;
+    let resolved = resolve_cli_write_topic(store, topic, Some(slot_key))?;
     let cwd = std::env::current_dir()?;
-    store.ensure_topic_writable_for_cwd(&cwd, &resolved)?;
     let slot = store.accept_challenge(&resolved, slot_key, &cwd.to_string_lossy())?;
     println!(
         "Accepted challenge on {} [human, {}] {} = {} (seq={})",
@@ -705,12 +726,10 @@ fn cmd_accept(
 
 fn cmd_dismiss(
     store: &TopicStore,
-    topic: Option<String>,
+    topic: Option<&str>,
     slot_key: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let resolved = resolve_cli_write_topic(store, topic)?;
-    let cwd = std::env::current_dir()?;
-    store.ensure_topic_writable_for_cwd(&cwd, &resolved)?;
+    let resolved = resolve_cli_write_topic(store, topic, Some(slot_key))?;
     let slot = store.dismiss_challenge(&resolved, slot_key)?;
     println!(
         "Dismissed challenge on {} (kept human {} = {})",
@@ -721,14 +740,13 @@ fn cmd_dismiss(
 
 fn cmd_note(
     store: &TopicStore,
-    topic: Option<String>,
+    topic: Option<&str>,
     summary: &str,
     body: Option<&str>,
     files: Vec<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let resolved = resolve_cli_write_topic(store, topic)?;
+    let resolved = resolve_cli_write_topic(store, topic, None)?;
     let cwd = std::env::current_dir()?;
-    store.ensure_topic_writable_for_cwd(&cwd, &resolved)?;
     let touches: Vec<FileTouch> = files
         .into_iter()
         .map(|p| FileTouch {
@@ -877,11 +895,23 @@ fn cmd_unbind(
 }
 
 fn cmd_purge(store: &TopicStore, topic: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
-    let resolved = resolve_cli_write_topic(store, topic)?;
-    if store.purge_topic(&resolved)? {
-        println!("Purged topic {resolved} and all its stored history.");
+    if let Some(named) = topic.filter(|t| !t.trim().is_empty()) {
+        return purge_and_report(store, &named);
+    }
+    let resolved = resolve_cli_write_topic(store, None, None)?;
+    let worktrees = store.worktree_topics_cleared_with(&std::env::current_dir()?, &resolved)?;
+    purge_and_report(store, &resolved)?;
+    for worktree in worktrees {
+        purge_and_report(store, &worktree)?;
+    }
+    Ok(())
+}
+
+fn purge_and_report(store: &TopicStore, topic: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if store.purge_topic(topic)? {
+        println!("Purged topic {topic} and all its stored history.");
     } else {
-        println!("Topic {resolved} not found.");
+        println!("Topic {topic} not found.");
     }
     Ok(())
 }

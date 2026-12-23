@@ -27,7 +27,8 @@ use self::render::{
     render_bootstrap_markdown,
 };
 use self::resolve::{
-    canonical_dir_string, detect_checkout_root_string, detect_git_branch, normalize_slot_status,
+    Checkout, canonical_dir_string, detect_checkout, detect_checkout_root_string,
+    detect_git_branch, normalize_slot_status, worktree_topic_prefix,
 };
 use self::store::{
     EntryRow, FileHashResult, PrecomputedFileTouch, SessionTouch, SlotChallengeWrite, StateWrite,
@@ -155,10 +156,76 @@ impl SubscriptionMode {
     }
 }
 
+/// How much of a topic a subscription shows. Computed from Git and bindings, never stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubscriptionView {
+    All,
+    /// Only `rule:*` slots: what a linked worktree sees of its main checkout.
+    Rules,
+}
+
+impl SubscriptionView {
+    pub(super) const fn rules_only(self) -> bool {
+        match self {
+            Self::All => false,
+            Self::Rules => true,
+        }
+    }
+
+    /// `topic_sessions` key that holds this view's cursor. `normalize_topic` strips `#`, so no topic collides.
+    pub(super) fn cursor_key(self, topic: &str) -> String {
+        match self {
+            Self::All => topic.to_string(),
+            Self::Rules => format!("{topic}#rules"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TopicSubscription {
     pub topic: String,
     pub mode: SubscriptionMode,
+    pub view: SubscriptionView,
+}
+
+impl TopicSubscription {
+    /// Whether turns, notes, and file touches from this directory belong in the topic.
+    pub const fn records_activity(&self) -> bool {
+        match (self.mode, self.view) {
+            (SubscriptionMode::ReadWrite, SubscriptionView::All) => true,
+            (SubscriptionMode::ReadOnly, _) | (_, SubscriptionView::Rules) => false,
+        }
+    }
+}
+
+/// Subscriptions before the main checkout's topics are narrowed to rules.
+struct CheckoutSubscriptions {
+    own: Vec<TopicSubscription>,
+    /// Topics of the main checkout; empty unless the directory is in a linked worktree.
+    main: Vec<TopicSubscription>,
+    repo_topic: Option<String>,
+}
+
+fn auto_subscription(topic: String) -> TopicSubscription {
+    TopicSubscription {
+        topic,
+        mode: SubscriptionMode::ReadWrite,
+        view: SubscriptionView::All,
+    }
+}
+
+fn first_writable(subs: Vec<TopicSubscription>) -> Result<Option<String>, TopicError> {
+    let mut read_only = None;
+    for sub in subs {
+        match sub.mode {
+            SubscriptionMode::ReadWrite => return Ok(Some(sub.topic)),
+            SubscriptionMode::ReadOnly => {
+                read_only.get_or_insert(sub.topic);
+            }
+        }
+    }
+    read_only.map_or(Ok(None), |topic| Err(TopicError::ReadOnly(topic)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -333,18 +400,34 @@ impl TopicStore {
         Ok(())
     }
 
-    /// Topic that receives a write when the caller names none: the first writable subscription.
-    pub fn default_write_topic(&self, cwd: &Path) -> Result<Option<String>, TopicError> {
-        let mut read_only = None;
-        for sub in self.resolve_topics_for_cwd(cwd)? {
-            match sub.mode {
-                SubscriptionMode::ReadWrite => return Ok(Some(sub.topic)),
-                SubscriptionMode::ReadOnly => {
-                    read_only.get_or_insert(sub.topic);
-                }
+    /// Topic that receives a write from `cwd`, or `None` outside any topic.
+    /// Rules from a linked worktree go to the main checkout's topic; everything else stays in the worktree.
+    pub fn resolve_write_topic(
+        &self,
+        cwd: &Path,
+        explicit: Option<&str>,
+        slot: Option<&str>,
+    ) -> Result<Option<String>, TopicError> {
+        let is_rule = match slot {
+            Some(raw) => parse_slot_id(raw)?.0 == "rule",
+            None => false,
+        };
+        let subs = self.checkout_subscriptions(cwd)?;
+        if let Some(raw) = explicit.filter(|t| !t.trim().is_empty()) {
+            let topic = normalize_topic(raw)?;
+            let in_worktree_topic = subs
+                .repo_topic
+                .as_deref()
+                .is_some_and(|repo| topic.starts_with(&worktree_topic_prefix(repo)));
+            if !(is_rule && in_worktree_topic) {
+                self.ensure_topic_writable_for_cwd(cwd, &topic)?;
+                return Ok(Some(topic));
             }
         }
-        read_only.map_or(Ok(None), |topic| Err(TopicError::ReadOnly(topic)))
+        if is_rule && !subs.main.is_empty() {
+            return first_writable(subs.main);
+        }
+        first_writable(subs.own)
     }
 
     pub fn upsert_state(&self, req: &UpsertStateRequest<'_>) -> Result<StateSlot, TopicError> {
@@ -569,7 +652,7 @@ impl TopicStore {
         let mut conn = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for sub in topics {
-            if sub.mode == SubscriptionMode::ReadOnly {
+            if !sub.records_activity() {
                 continue;
             }
             let Ok(topic) = normalize_topic(&sub.topic) else {
@@ -812,7 +895,15 @@ impl TopicStore {
     ) -> Result<BootstrapPacket, TopicError> {
         let topic = normalize_topic(topic_raw)?;
         let conn = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
-        build_bootstrap_packet_tx(&conn, &topic, "", "", query.unwrap_or(""), unix_now())
+        build_bootstrap_packet_tx(
+            &conn,
+            &topic,
+            SubscriptionView::All,
+            "",
+            "",
+            query.unwrap_or(""),
+            unix_now(),
+        )
     }
 
     pub fn render_topic_markdown(
@@ -824,8 +915,63 @@ impl TopicStore {
         Ok(render_bootstrap_markdown(
             &packet,
             SubscriptionMode::ReadWrite,
+            SubscriptionView::All,
             unix_now(),
         ))
+    }
+
+    /// Snapshot every topic visible from a directory. A rules-only topic without rules is left out.
+    fn visible_packets(
+        &self,
+        cwd: &Path,
+        query: Option<&str>,
+    ) -> Result<Vec<(TopicSubscription, BootstrapPacket)>, TopicError> {
+        let subs = self.resolve_topics_for_cwd(cwd)?;
+        let conn = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
+        let mut out = Vec::with_capacity(subs.len());
+        for sub in subs {
+            let packet = build_bootstrap_packet_tx(
+                &conn,
+                &sub.topic,
+                sub.view,
+                "",
+                "",
+                query.unwrap_or(""),
+                unix_now(),
+            )?;
+            if !(sub.view.rules_only() && packet.state.is_empty()) {
+                out.push((sub, packet));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Render every topic visible from a directory, or `None` outside any topic.
+    pub fn render_visible_markdown(
+        &self,
+        cwd: &Path,
+        query: Option<&str>,
+    ) -> Result<Option<String>, TopicError> {
+        let sections: Vec<String> = self
+            .visible_packets(cwd, query)?
+            .iter()
+            .map(|(sub, packet)| render_bootstrap_markdown(packet, sub.mode, sub.view, unix_now()))
+            .collect();
+        Ok((!sections.is_empty()).then(|| sections.join("\n\n")))
+    }
+
+    /// Snapshot of a directory's first topic, with the repo's rules added to its state.
+    pub fn visible_snapshot(&self, cwd: &Path) -> Result<Option<BootstrapPacket>, TopicError> {
+        let mut packets = self.visible_packets(cwd, None)?.into_iter();
+        let Some((_, mut first)) = packets.next() else {
+            return Ok(None);
+        };
+        for (sub, packet) in packets {
+            if sub.view.rules_only() {
+                first.state.extend(packet.state);
+            }
+        }
+        Ok(Some(first))
     }
 
     pub fn read_entry(&self, topic_raw: &str, seq: i64) -> Result<TopicEntry, TopicError> {
@@ -920,8 +1066,8 @@ impl TopicStore {
         tx.execute("DELETE FROM topic_entries WHERE topic = ?1", params![topic])?;
         tx.execute("DELETE FROM topic_state WHERE topic = ?1", params![topic])?;
         tx.execute(
-            "DELETE FROM topic_sessions WHERE topic = ?1",
-            params![topic],
+            "DELETE FROM topic_sessions WHERE topic IN (?1, ?2)",
+            params![topic, SubscriptionView::Rules.cursor_key(&topic)],
         )?;
         tx.execute(
             "DELETE FROM topic_session_files WHERE topic = ?1",
@@ -938,6 +1084,23 @@ impl TopicStore {
         let removed = tx.execute("DELETE FROM topics WHERE name = ?1", params![topic])?;
         tx.commit()?;
         Ok(removed > 0)
+    }
+
+    /// Worktree topics that a default purge from `cwd` clears along with `topic`: all of them when `cwd` is
+    /// the main checkout and `topic` is its automatic repo topic, otherwise none.
+    pub fn worktree_topics_cleared_with(
+        &self,
+        cwd: &Path,
+        topic: &str,
+    ) -> Result<Vec<String>, TopicError> {
+        let subs = self.checkout_subscriptions(cwd)?;
+        if !subs.main.is_empty() || subs.repo_topic.as_deref() != Some(topic) {
+            return Ok(Vec::new());
+        }
+        let prefix = worktree_topic_prefix(topic);
+        let mut topics = self.list_topics(true)?;
+        topics.retain(|t| t.name.starts_with(&prefix));
+        Ok(topics.into_iter().map(|t| t.name).collect())
     }
 
     pub fn bind_directory(
@@ -1003,27 +1166,72 @@ impl TopicStore {
 
     /// Resolve active topic subscriptions for a working directory in deterministic precedence order.
     pub fn resolve_topics_for_cwd(&self, cwd: &Path) -> Result<Vec<TopicSubscription>, TopicError> {
-        if let Ok(env_val) = std::env::var("KVAR_TOPICS") {
-            let parsed = parse_topic_spec_list(&env_val);
-            if !parsed.is_empty() {
-                return Ok(parsed);
+        let CheckoutSubscriptions { mut own, main, .. } = self.checkout_subscriptions(cwd)?;
+        for sub in main {
+            if !own.iter().any(|s| s.topic == sub.topic) {
+                own.push(TopicSubscription {
+                    view: SubscriptionView::Rules,
+                    ..sub
+                });
             }
         }
-        let bound = self.lookup_bound_topics(cwd)?;
-        if !bound.is_empty() {
-            return Ok(bound);
-        }
-        if let Some(auto) = infer_auto_topic(cwd) {
-            return Ok(vec![TopicSubscription {
-                topic: auto,
-                mode: SubscriptionMode::ReadWrite,
-            }]);
-        }
-        Ok(Vec::new())
+        Ok(own)
     }
 
-    fn lookup_bound_topics(&self, cwd: &Path) -> Result<Vec<TopicSubscription>, TopicError> {
+    fn checkout_subscriptions(&self, cwd: &Path) -> Result<CheckoutSubscriptions, TopicError> {
+        if let Ok(env_val) = std::env::var("KVAR_TOPICS") {
+            let own = parse_topic_spec_list(&env_val);
+            if !own.is_empty() {
+                return Ok(CheckoutSubscriptions {
+                    own,
+                    main: Vec::new(),
+                    repo_topic: None,
+                });
+            }
+        }
+        let Some(Checkout { repo_topic, linked }) = detect_checkout(cwd) else {
+            return Ok(CheckoutSubscriptions {
+                own: self.lookup_bound_topics(cwd, None)?,
+                main: Vec::new(),
+                repo_topic: None,
+            });
+        };
+        let or_auto = |bound: Vec<TopicSubscription>, topic: &str| {
+            if bound.is_empty() {
+                vec![auto_subscription(topic.to_string())]
+            } else {
+                bound
+            }
+        };
+        let (own, main) = match linked {
+            None => {
+                let bound = self.lookup_bound_topics(cwd, None)?;
+                (or_auto(bound, &repo_topic), Vec::new())
+            }
+            Some(wt) => {
+                let bound = self.lookup_bound_topics(cwd, Some(&wt.root))?;
+                let main_bound = self.lookup_bound_topics(&wt.main_dir, None)?;
+                (or_auto(bound, &wt.topic), or_auto(main_bound, &repo_topic))
+            }
+        };
+        Ok(CheckoutSubscriptions {
+            own,
+            main,
+            repo_topic: Some(repo_topic),
+        })
+    }
+
+    /// Bindings of the closest bound directory at or above `cwd`, stopping at `within` when given.
+    fn lookup_bound_topics(
+        &self,
+        cwd: &Path,
+        within: Option<&Path>,
+    ) -> Result<Vec<TopicSubscription>, TopicError> {
         let canon = canonical_dir_string(cwd)?;
+        let min_len = within
+            .map(canonical_dir_string)
+            .transpose()?
+            .map_or(0, |root| root.len());
         let conn = self.conn.lock().map_err(|_| TopicError::LockPoisoned)?;
         let mut stmt = conn.prepare(
             "SELECT dir, topic, mode FROM topic_bindings ORDER BY length(dir) DESC, topic ASC",
@@ -1046,7 +1254,7 @@ impl TopicStore {
                         .as_bytes()
                         .get(dir.len())
                         .is_some_and(|&b| b == b'/' || b == b'\\'));
-            if !is_match {
+            if !is_match || dir.len() < min_len {
                 continue;
             }
             match best_len {
@@ -1057,6 +1265,7 @@ impl TopicStore {
             matched.push(TopicSubscription {
                 topic,
                 mode: SubscriptionMode::parse(&mode),
+                view: SubscriptionView::All,
             });
         }
         Ok(matched)
@@ -1406,6 +1615,7 @@ mod tests {
         let subs = vec![TopicSubscription {
             topic: "billing-a1b2c3".into(),
             mode: SubscriptionMode::ReadWrite,
+            view: SubscriptionView::All,
         }];
 
         let text = store
@@ -1529,6 +1739,7 @@ mod tests {
         let subs = vec![TopicSubscription {
             topic: topic.into(),
             mode: SubscriptionMode::ReadWrite,
+            view: SubscriptionView::All,
         }];
 
         store.upsert_state(&UpsertStateRequest {

@@ -21,29 +21,33 @@ struct ContextSetArgs {
     slot: String,
     /// Concise current truth (1 short active-voice sentence, 20 words max).
     value: String,
-    /// Optional topic name (defaults to current working directory repo topic).
+    /// Optional topic name (defaults to the session's repo or worktree).
     topic: Option<String>,
     /// Slot lifecycle status: `active` (default) or `resolved`.
     status: Option<String>,
     /// Short reason or evidence when reversing a slot or challenging a human slot.
     reason: Option<String>,
+    /// Directory the session works in. Hooks fill this in; omit it to use the server's directory.
+    cwd: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ContextPostArgs {
     /// Short summary of what was discovered or changed.
     summary: String,
-    /// Optional topic name (defaults to current working directory repo topic).
+    /// Optional topic name (defaults to the session's repo or worktree).
     topic: Option<String>,
     /// Optional detailed body (capped at 32 KiB), retrievable via `context_read`.
     body: Option<String>,
     /// Optional list of relevant file paths touched or mapped.
     files: Option<Vec<String>>,
+    /// Directory the session works in. Hooks fill this in; omit it to use the server's directory.
+    cwd: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ContextReadArgs {
-    /// Optional topic name (defaults to current working directory repo topic).
+    /// Optional topic name (defaults to the session's repo or worktree).
     topic: Option<String>,
     /// Exact sequence number to fetch with its full body.
     seq: Option<i64>,
@@ -51,6 +55,8 @@ struct ContextReadArgs {
     since_seq: Option<i64>,
     /// Maximum entries returned for `since_seq` queries (1-50, default 20).
     limit: Option<usize>,
+    /// Directory the session works in. Hooks fill this in; omit it to use the server's directory.
+    cwd: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -65,16 +71,20 @@ struct ContextSearchArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ContextSyncArgs {
-    /// Optional topic name (defaults to current working directory repo topic).
+    /// Optional topic name (defaults to the session's repo or worktree).
     topic: Option<String>,
     /// Optional task prompt or question used to recall matching historical turns via FTS5.
     query: Option<String>,
+    /// Directory the session works in. Hooks fill this in; omit it to use the server's directory.
+    cwd: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ContextListArgs {
     /// Include closed topics as well as active ones.
     include_closed: Option<bool>,
+    /// Directory the session works in. Hooks fill this in; omit it to use the server's directory.
+    cwd: Option<String>,
 }
 
 #[derive(Clone)]
@@ -123,8 +133,13 @@ impl KvarServer {
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let markdown = self
             .run_store(move |store| {
-                let topic = resolve_mcp_topic(store, args.topic)?;
-                store.render_topic_markdown(&topic, args.query.as_deref())
+                if let Some(topic) = args.topic.filter(|t| !t.trim().is_empty()) {
+                    return store.render_topic_markdown(&topic, args.query.as_deref());
+                }
+                let cwd = session_dir(store, args.cwd)?;
+                store
+                    .render_visible_markdown(&cwd, args.query.as_deref())?
+                    .ok_or_else(no_inferred_topic)
             })
             .await?;
         Ok(CallToolResult::success(vec![ContentBlock::text(markdown)]))
@@ -132,7 +147,7 @@ impl KvarServer {
 
     #[tool(
         name = "context_set",
-        description = "Upsert a compacted state slot (`goal`, `rule:<key>`, `decision:<key>`, `dead_end:<key>`, `blocked:<key>`). Write one short active-voice sentence (20 words max). Pass `reason` when reversing a slot or challenging a human slot. Blocks secrets."
+        description = "Upsert a compacted state slot (`goal`, `rule:<key>`, `decision:<key>`, `dead_end:<key>`, `blocked:<key>`). Write one short active-voice sentence (20 words max). In a linked Git worktree, `rule:` slots are shared by the whole repo and all other slots stay in that worktree. Pass `reason` when reversing a slot or challenging a human slot. Blocks secrets."
     )]
     async fn context_set(
         &self,
@@ -141,9 +156,10 @@ impl KvarServer {
         let session_id = self.session_id.clone();
         let outcome = self
             .run_store(move |store| {
-                let cwd = current_dir_path();
-                let topic = resolve_mcp_write_topic(store, args.topic)?;
-                store.ensure_topic_writable_for_cwd(&cwd, &topic)?;
+                let cwd = session_dir(store, args.cwd)?;
+                let topic = store
+                    .resolve_write_topic(&cwd, args.topic.as_deref(), Some(&args.slot))?
+                    .ok_or_else(no_inferred_topic)?;
                 let status = args.status.unwrap_or_else(|| "active".to_string());
                 store.write_state(&UpsertStateRequest {
                     topic: &topic,
@@ -179,9 +195,10 @@ impl KvarServer {
         let session_id = self.session_id.clone();
         let entry = self
             .run_store(move |store| {
-                let cwd = current_dir_path();
-                let topic = resolve_mcp_write_topic(store, args.topic)?;
-                store.ensure_topic_writable_for_cwd(&cwd, &topic)?;
+                let cwd = session_dir(store, args.cwd)?;
+                let topic = store
+                    .resolve_write_topic(&cwd, args.topic.as_deref(), None)?
+                    .ok_or_else(no_inferred_topic)?;
                 let files: Vec<FileTouch> = args
                     .files
                     .unwrap_or_default()
@@ -220,7 +237,7 @@ impl KvarServer {
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let val = self
             .run_store(move |store| {
-                let topic = resolve_mcp_topic(store, args.topic)?;
+                let topic = resolve_mcp_topic(store, args.topic, args.cwd)?;
                 if let Some(seq) = args.seq {
                     let entry = store.read_entry(&topic, seq)?;
                     Ok(json!(entry))
@@ -264,7 +281,7 @@ impl KvarServer {
         let val = self
             .run_store(move |store| {
                 let topics = store.list_topics(args.include_closed.unwrap_or(false))?;
-                let cwd = current_dir_path();
+                let cwd = session_dir(store, args.cwd)?;
                 let current_topics = store.resolve_topics_for_cwd(&cwd)?;
                 Ok(json!({
                     "current_dir_topics": current_topics,
@@ -303,13 +320,17 @@ impl ServerHandler for KvarServer {
     }
 }
 
-fn resolve_mcp_topic(store: &TopicStore, explicit: Option<String>) -> Result<String, TopicError> {
+fn resolve_mcp_topic(
+    store: &TopicStore,
+    explicit: Option<String>,
+    cwd: Option<String>,
+) -> Result<String, TopicError> {
     if let Some(t) = explicit
         && !t.trim().is_empty()
     {
         return Ok(t);
     }
-    let cwd = current_dir_path();
+    let cwd = session_dir(store, cwd)?;
     let subs = store.resolve_topics_for_cwd(&cwd)?;
     subs.into_iter()
         .next()
@@ -317,16 +338,14 @@ fn resolve_mcp_topic(store: &TopicStore, explicit: Option<String>) -> Result<Str
         .ok_or_else(no_inferred_topic)
 }
 
-fn resolve_mcp_write_topic(
-    store: &TopicStore,
-    explicit: Option<String>,
-) -> Result<String, TopicError> {
-    match explicit {
-        Some(t) if !t.trim().is_empty() => Ok(t),
-        _ => store
-            .default_write_topic(&current_dir_path())?
-            .ok_or_else(no_inferred_topic),
+/// The session's directory, or the server's when the session's has no topic of its own.
+fn session_dir(store: &TopicStore, cwd: Option<String>) -> Result<PathBuf, TopicError> {
+    if let Some(dir) = cwd.map(PathBuf::from).filter(|d| d.is_absolute())
+        && !store.resolve_topics_for_cwd(&dir)?.is_empty()
+    {
+        return Ok(dir);
     }
+    Ok(current_dir_path())
 }
 
 fn no_inferred_topic() -> TopicError {

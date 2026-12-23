@@ -1,14 +1,16 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use sha2::{Digest, Sha256};
 
-use super::{SubscriptionMode, TopicError, TopicSubscription};
+use super::{SubscriptionMode, SubscriptionView, TopicError, TopicSubscription};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitContext {
     pub worktree_root: PathBuf,
+    pub git_dir: PathBuf,
     pub common_dir: PathBuf,
     pub repo_name: String,
     pub branch: String,
@@ -138,26 +140,100 @@ pub fn parse_topic_spec_list(raw: &str) -> Vec<TopicSubscription> {
         if let Ok(topic) = normalize_topic(name_part)
             && !out.iter().any(|s: &TopicSubscription| s.topic == topic)
         {
-            out.push(TopicSubscription { topic, mode });
+            out.push(TopicSubscription {
+                topic,
+                mode,
+                view: SubscriptionView::All,
+            });
         }
     }
     out
 }
 
-pub fn infer_auto_topic(cwd: &Path) -> Option<String> {
+const MAX_WORKTREE_SLUG_CHARS: usize = 32;
+
+/// The automatic topics of the Git checkout that contains a directory.
+pub(super) struct Checkout {
+    pub(super) repo_topic: String,
+    pub(super) linked: Option<LinkedWorktree>,
+}
+
+pub(super) struct LinkedWorktree {
+    pub(super) topic: String,
+    pub(super) root: PathBuf,
+    /// The main checkout, or the Git directory itself in a bare repository.
+    pub(super) main_dir: PathBuf,
+}
+
+pub(super) fn worktree_topic_prefix(repo_topic: &str) -> String {
+    format!("{repo_topic}/wt-")
+}
+
+pub(super) fn detect_checkout(cwd: &Path) -> Option<Checkout> {
     let git = detect_git_context(cwd)?;
-    let repo_slug = slug_segment(&git.repo_name);
-    let prefix = if repo_slug.is_empty() {
-        "repo".to_string()
+    let common_dir = fs::canonicalize(&git.common_dir).unwrap_or(git.common_dir);
+    let git_dir = fs::canonicalize(&git.git_dir).unwrap_or(git.git_dir);
+    let repo_topic = normalize_topic(&format!(
+        "{}-{}",
+        slug_or(&git.repo_name, "repo"),
+        short_hash(&common_dir.to_string_lossy())
+    ))
+    .ok()?;
+    let linked = if git_dir == common_dir {
+        None
     } else {
-        repo_slug
+        Some(LinkedWorktree {
+            topic: worktree_topic(&repo_topic, &git_dir)?,
+            root: git.worktree_root,
+            main_dir: if common_dir.ends_with(".git") {
+                common_dir.parent()?.to_path_buf()
+            } else {
+                common_dir
+            },
+        })
     };
-    let canonical_common = fs::canonicalize(&git.common_dir).unwrap_or(git.common_dir);
-    let mut hasher = Sha256::new();
-    hasher.update(canonical_common.to_string_lossy().as_bytes());
-    let digest = hex::encode(hasher.finalize());
-    let short_hash = &digest[..6];
-    normalize_topic(&format!("{prefix}-{short_hash}")).ok()
+    Some(Checkout { repo_topic, linked })
+}
+
+/// Git writes `commondir` once per `worktree add`, so its mtime tells a recreated worktree from the old one.
+fn worktree_topic(repo_topic: &str, git_dir: &Path) -> Option<String> {
+    let created_nanos = fs::metadata(git_dir.join("commondir"))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let name = git_dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let slug: String = slug_or(name, "worktree")
+        .chars()
+        .take(MAX_WORKTREE_SLUG_CHARS)
+        .collect();
+    let hash = short_hash(&format!("{}\n{created_nanos}", git_dir.to_string_lossy()));
+    let prefix = worktree_topic_prefix(repo_topic);
+    normalize_topic(&format!("{prefix}{slug}-{hash}")).ok()
+}
+
+fn slug_or(raw: &str, fallback: &str) -> String {
+    let slug = slug_segment(raw);
+    if slug.is_empty() {
+        fallback.to_string()
+    } else {
+        slug
+    }
+}
+
+fn short_hash(input: &str) -> String {
+    let mut hex = hex::encode(Sha256::digest(input.as_bytes()));
+    hex.truncate(6);
+    hex
+}
+
+pub fn infer_auto_topic(cwd: &Path) -> Option<String> {
+    let checkout = detect_checkout(cwd)?;
+    Some(
+        checkout
+            .linked
+            .map_or(checkout.repo_topic, |linked| linked.topic),
+    )
 }
 
 pub fn detect_git_root(start: &Path) -> Option<PathBuf> {
@@ -190,6 +266,7 @@ pub fn detect_git_context(start: &Path) -> Option<GitContext> {
                 .to_string();
             return Some(GitContext {
                 worktree_root: cur,
+                git_dir: dot_git.clone(),
                 common_dir: dot_git,
                 repo_name,
                 branch,
@@ -216,6 +293,7 @@ pub fn detect_git_context(start: &Path) -> Option<GitContext> {
                 let branch = read_head_branch(&resolved_git_dir.join("HEAD")).unwrap_or_default();
                 return Some(GitContext {
                     worktree_root: cur,
+                    git_dir: resolved_git_dir,
                     common_dir,
                     repo_name,
                     branch,
