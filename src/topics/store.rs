@@ -12,8 +12,8 @@ use crate::secrets;
 use super::render::slot_kind_priority;
 use super::{
     ACTIVE_SIBLING_WINDOW_SECS, DEFAULT_RECENT_TURNS, MAX_HASH_FILE_BYTES, MAX_TURN_SUMMARY_BYTES,
-    SessionPresence, StateSlot, SubscriptionMode, TopicBinding, TopicEntry, TopicError,
-    TopicSearchHit,
+    SessionPresence, StateSlot, SubscriptionMode, SubscriptionView, TopicBinding, TopicEntry,
+    TopicError, TopicSearchHit,
 };
 
 const SCHEMA_VERSION: &str = "3";
@@ -948,15 +948,17 @@ pub(super) fn load_single_state_slot_tx(
 pub(super) fn load_active_state_tx(
     conn: &Connection,
     topic: &str,
+    view: SubscriptionView,
 ) -> Result<Vec<StateSlot>, rusqlite::Error> {
     let mut stmt = conn.prepare(
         "SELECT topic, slot_key, kind, value, status, author, updated_seq, updated_at, prev_seq, authority, reason, challenge, challenge_status, challenge_author, challenge_reason, challenge_seq
          FROM topic_state
          WHERE topic = ?1 AND (status = 'active' OR challenge_seq > 0)
+           AND (?2 = 0 OR slot_key LIKE 'rule:%')
          ORDER BY updated_seq DESC",
     )?;
     let mut slots: Vec<StateSlot> = stmt
-        .query_map(params![topic], row_to_state_slot)?
+        .query_map(params![topic, view.rules_only()], row_to_state_slot)?
         .collect::<Result<Vec<_>, _>>()?;
     slots.sort_by(|a, b| {
         slot_kind_priority(&a.kind)
@@ -1076,6 +1078,7 @@ pub(super) fn load_recent_turns_tx(
 pub(super) fn load_unseen_entries_tx(
     conn: &Connection,
     topic: &str,
+    view: SubscriptionView,
     last_seen_seq: i64,
     exclude_session: &str,
     limit: usize,
@@ -1085,11 +1088,18 @@ pub(super) fn load_unseen_entries_tx(
         "SELECT topic, seq, author, harness, kind, slot_key, summary, files_json, created_at
          FROM topic_entries
          WHERE topic = ?1 AND seq > ?2 AND author != ?3
+           AND (?5 = 0 OR slot_key LIKE 'rule:%')
          ORDER BY seq ASC
          LIMIT ?4",
     )?;
     stmt.query_map(
-        params![topic, last_seen_seq, exclude_session, cap],
+        params![
+            topic,
+            last_seen_seq,
+            exclude_session,
+            cap,
+            view.rules_only()
+        ],
         row_to_entry_compact,
     )?
     .collect::<Result<Vec<_>, _>>()
@@ -1098,6 +1108,7 @@ pub(super) fn load_unseen_entries_tx(
 pub(super) fn load_unseen_state_keys_tx(
     conn: &Connection,
     topic: &str,
+    view: SubscriptionView,
     last_seen_seq: i64,
     exclude_session: &str,
 ) -> Result<Vec<String>, rusqlite::Error> {
@@ -1106,10 +1117,14 @@ pub(super) fn load_unseen_state_keys_tx(
          FROM topic_entries
          WHERE topic = ?1 AND seq > ?2 AND kind IN ('state', 'challenge')
            AND slot_key != '' AND author != ?3
+           AND (?4 = 0 OR slot_key LIKE 'rule:%')
          ORDER BY seq ASC",
     )?;
-    stmt.query_map(params![topic, last_seen_seq, exclude_session], |r| r.get(0))?
-        .collect::<Result<Vec<_>, _>>()
+    stmt.query_map(
+        params![topic, last_seen_seq, exclude_session, view.rules_only()],
+        |r| r.get(0),
+    )?
+    .collect::<Result<Vec<_>, _>>()
 }
 
 pub(super) fn search_entries_tx(

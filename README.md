@@ -132,7 +132,7 @@ For MCP-only clients, add:
 }
 ```
 
-> **Note:** Universal MCP clients get shared working context (`context_sync`, `context_set`, `context_post`, `context_read`, `context_search`, `context_list`). Native hooks add automatic prompt briefings, turn capture, and the `PreToolUse` edit and `git commit` guards. Re-run `kvar connect` after upgrading so the shell-tool matcher for the commit guard is installed.
+> **Note:** Universal MCP clients get shared working context (`context_sync`, `context_set`, `context_post`, `context_read`, `context_search`, `context_list`). Native hooks add automatic prompt briefings, turn capture, and the `PreToolUse` edit and `git commit` guards. Re-run `kvar connect` after upgrading so new hook matchers are installed.
 
 ---
 
@@ -152,7 +152,7 @@ For MCP-only clients, add:
                      Immutable event log · Current-state projection · Per-path edit versions
 ```
 
-- **One topic per repository:** Auto-keyed by canonical Git common dir (`<repo>-<6hex>`). Switching branches or rebasing (detached HEAD) never wipes your rules; linked Git worktrees share rules while keeping file edit conflicts scoped to each checkout root; unrelated repos with the same folder name never collide.
+- **Rules belong to the repo, everything else belongs to the worktree:** Each linked Git worktree gets its own goal, decisions, and turns automatically, and sees the `rule:*` slots of the main checkout. To share a decision with every worktree, make it a rule. Topics are keyed by canonical Git directory (`<repo>-<6hex>`, plus `/wt-<name>-<6hex>` in a worktree), so switching branches or rebasing never wipes context and unrelated repos with the same folder name never collide. See [the design](docs/design/worktree-scopes.md).
 - **Lossless bounded delivery:** Bootstrap never truncates `STATE` or `PROTOCOL`. Deltas page oldest-first within a global byte budget and advance a session's cursor strictly through delivered entries.
 - **Human vs. agent authority:** Slots written from your CLI (`kvar set ...`) are marked `human`. Identical agent replays are no-ops; differing agent proposals become `CHALLENGE` records until you run `kvar accept` or `kvar dismiss`. *(Workflow guard — any agent granted unrestricted shell access can run CLI commands.)*
 
@@ -160,7 +160,7 @@ For MCP-only clients, add:
 
 ## Day-to-Day Commands
 
-Every topic command auto-resolves the repo topic for your current directory (pass `-t <topic>` to override):
+Every topic command auto-resolves the topic for your current directory (pass `-t <topic>` to override):
 
 ```bash
 # Watch live truth, active siblings, and pending challenges in a corner pane
@@ -181,7 +181,7 @@ kvar bind client-a product-core:ro --dir ~/dev/client-a
 # Inspect wiring, resolved topics, and pending challenges
 kvar doctor
 
-# Export compacted Markdown, or permanently wipe stored history for a topic
+# Export compacted Markdown, or permanently wipe stored history (from the main checkout: its worktrees too)
 kvar status > ~/notes/annual-downgrade.md
 kvar purge
 ```
@@ -190,7 +190,7 @@ kvar purge
 
 ## MCP Tools
 
-`topic` is optional on every tool and defaults to the repository topic for the server's working directory.
+`topic` is optional on every tool and defaults to the repository or worktree of the session. `cwd` tells the server where the session works; the Claude Code hook fills it in, and it defaults to the server's working directory.
 
 | Tool | Purpose |
 |---|---|

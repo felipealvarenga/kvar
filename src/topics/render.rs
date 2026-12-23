@@ -5,9 +5,9 @@ use crate::db::truncate_utf8;
 use super::poll::{ChallengeNotice, DeltaItem, DeltaPlan, DriftWarning, InvalidatedSlot};
 use super::{
     ACTIVE_EDIT_WINDOW_SECS, BootstrapPacket, FileConflict, MAX_BOOTSTRAP_EXTRAS_BYTES,
-    MAX_DELTA_ITEM_PREVIEW_BYTES, MAX_DELTA_TURN_PREVIEW_BYTES, MAX_FULL_BODY_BYTES,
-    MAX_RECALLED_PREVIEW_BYTES, MAX_TURN_SUMMARY_BYTES, SessionPresence, StateSlot,
-    SubscriptionMode, TopicEntry, TopicSearchHit,
+    MAX_DELTA_BYTES, MAX_DELTA_ITEM_PREVIEW_BYTES, MAX_DELTA_TURN_PREVIEW_BYTES,
+    MAX_FULL_BODY_BYTES, MAX_RECALLED_PREVIEW_BYTES, MAX_TURN_SUMMARY_BYTES, SessionPresence,
+    StateSlot, SubscriptionMode, SubscriptionView, TopicEntry, TopicSearchHit,
 };
 
 pub(super) fn combine_poll_sections(
@@ -40,6 +40,7 @@ pub(super) fn combine_poll_sections(
 pub(super) fn render_bootstrap_markdown(
     packet: &BootstrapPacket,
     mode: SubscriptionMode,
+    view: SubscriptionView,
     now: i64,
 ) -> String {
     let mut out = String::new();
@@ -48,6 +49,15 @@ pub(super) fn render_bootstrap_markdown(
     } else {
         ""
     };
+    if view.rules_only() {
+        let _ = writeln!(
+            out,
+            "REPO RULES {}{mode_tag} (shared by every worktree, seq {})",
+            packet.topic, packet.latest_seq
+        );
+        append_state_section(&mut out, &packet.state);
+        return out.trim_end().to_string();
+    }
     let sib_count = packet.active_siblings.len();
     let sib_word = if sib_count == 1 {
         "sibling"
@@ -252,7 +262,12 @@ fn append_recent_section(out: &mut String, topic: &str, recent: &[TopicEntry]) {
     }
 }
 
-pub(super) fn render_delta_budgeted(plan: &DeltaPlan, budget: usize, now: i64) -> (String, i64) {
+/// Render what fits and the last entry it covers, or `None` to leave the whole topic for the next prompt.
+pub(super) fn render_delta_budgeted(
+    plan: &DeltaPlan,
+    budget: usize,
+    now: i64,
+) -> Option<(String, i64)> {
     let mut out = String::new();
     append_conflicts_section(&mut out, &plan.conflicts, now, "editing");
 
@@ -266,8 +281,13 @@ pub(super) fn render_delta_budgeted(plan: &DeltaPlan, budget: usize, now: i64) -
 
     for (idx, sourced) in plan.items.iter().enumerate() {
         let preview_cost = estimate_delta_item_bytes(&sourced.item);
-        if idx > 0 && used_bytes + preview_cost > budget {
-            break;
+        if used_bytes + preview_cost > budget {
+            if idx == 0 && budget < MAX_DELTA_BYTES {
+                return None;
+            }
+            if idx > 0 {
+                break;
+            }
         }
         used_bytes += preview_cost;
         admitted_count += 1;
@@ -299,27 +319,29 @@ pub(super) fn render_delta_budgeted(plan: &DeltaPlan, budget: usize, now: i64) -
     append_delta_turns(&mut body, &plan.topic, &turns);
 
     if has_deferred {
-        let note = if plan.has_more_unfetched {
-            format!(
-                "- (+{}+ more unseen updates; delivered on next turn or call context_read(\"{}\", since_seq={}))",
-                remaining.max(1),
-                plan.topic,
-                delivered_seq
-            )
+        let count = if plan.has_more_unfetched {
+            format!("{}+", remaining.max(1))
         } else {
-            format!(
-                "- (+{remaining} more unseen updates; delivered on next turn or call context_read(\"{}\", since_seq={}))",
-                plan.topic, delivered_seq
-            )
+            remaining.to_string()
         };
-        let _ = writeln!(body, "{note}");
+        let read_hint = match plan.view {
+            SubscriptionView::All => format!(
+                " or call context_read(\"{}\", since_seq={delivered_seq})",
+                plan.topic
+            ),
+            SubscriptionView::Rules => String::new(),
+        };
+        let _ = writeln!(
+            body,
+            "- (+{count} more unseen updates; delivered on next turn{read_hint})"
+        );
     }
 
     if body.len() + 200 <= budget {
         append_delta_working_section(&mut body, &plan.active_siblings, now);
     }
 
-    (body.trim_end().to_string(), delivered_seq)
+    Some((body.trim_end().to_string(), delivered_seq))
 }
 
 fn estimate_delta_item_bytes(item: &DeltaItem) -> usize {

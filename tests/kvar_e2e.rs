@@ -9,8 +9,8 @@ use kvar::hooks::{
     disconnect_harnesses, handle_hook_event,
 };
 use kvar::topics::{
-    FileTouch, PublishTurnRequest, StateAuthority, SubscriptionMode, TopicError, TopicStore,
-    TopicSubscription, UpsertStateRequest, infer_auto_topic,
+    FileTouch, PublishTurnRequest, StateAuthority, SubscriptionMode, SubscriptionView, TopicError,
+    TopicStore, TopicSubscription, UpsertStateRequest, infer_auto_topic,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -74,7 +74,7 @@ fn repo_identity_separates_same_named_repos_survives_branch_switch_and_scopes_wo
     assert_eq!(work_topic, detached_topic);
 
     let wt2_topic = infer_auto_topic(&wt_a2).ok_or("expected linked worktree topic")?;
-    assert_eq!(work_topic, wt2_topic);
+    assert!(wt2_topic.starts_with(&format!("{work_topic}/wt-wt2-")));
 
     fs::write(repo_b.join(".kvar-topics"), format!("{work_topic}\n"))?;
     let resolved_b = store.resolve_topics_for_cwd(&repo_b)?;
@@ -215,6 +215,7 @@ fn bootstrap_never_truncates_rules_and_delta_drains_60_entries_losslessly()
     let subs = vec![TopicSubscription {
         topic: topic.into(),
         mode: SubscriptionMode::ReadWrite,
+        view: SubscriptionView::All,
     }];
 
     for idx in 1..=4 {
@@ -1127,6 +1128,20 @@ fn mcp_context_set(
     value: &str,
     reason: Option<&str>,
 ) -> Result<Value, Box<dyn std::error::Error>> {
+    let mut arguments = json!({ "slot": "decision:rounding", "value": value });
+    if let Some(reason) = reason {
+        arguments["reason"] = json!(reason);
+    }
+    mcp_call(state_dir, repo, session, "context_set", &arguments)
+}
+
+fn mcp_call(
+    state_dir: &Path,
+    repo: &Path,
+    session: &str,
+    tool: &str,
+    arguments: &Value,
+) -> Result<Value, Box<dyn std::error::Error>> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_kvar"))
         .arg("--state")
         .arg(state_dir)
@@ -1142,10 +1157,6 @@ fn mcp_context_set(
         .spawn()?;
     let mut stdin = child.stdin.take().ok_or("missing mcp stdin")?;
     let stdout = child.stdout.take().ok_or("missing mcp stdout")?;
-    let mut arguments = json!({ "slot": "decision:rounding", "value": value });
-    if let Some(reason) = reason {
-        arguments["reason"] = json!(reason);
-    }
     for message in [
         json!({
             "jsonrpc": "2.0",
@@ -1162,7 +1173,7 @@ fn mcp_context_set(
             "jsonrpc": "2.0",
             "id": 2,
             "method": "tools/call",
-            "params": { "name": "context_set", "arguments": arguments }
+            "params": { "name": tool, "arguments": arguments }
         }),
     ] {
         writeln!(stdin, "{message}")?;
@@ -1178,8 +1189,8 @@ fn mcp_context_set(
     }
     drop(stdin);
     let _ = child.wait()?;
-    let result = result.ok_or("mcp server closed before answering context_set")?;
-    assert_ne!(result["isError"], true, "context_set failed: {result}");
+    let result = result.ok_or("mcp server closed before answering")?;
+    assert_ne!(result["isError"], true, "{tool} failed: {result}");
     Ok(result)
 }
 
@@ -1598,6 +1609,7 @@ fn assert_all_rules_arrive_when_first_is_rewritten_by(
     let subs = [TopicSubscription {
         topic: topic.into(),
         mode: SubscriptionMode::ReadWrite,
+        view: SubscriptionView::All,
     }];
     set_agent_rule(&store, topic, "rule:seed", "Seed rule.", "claude:writer")?;
     store
@@ -1759,5 +1771,509 @@ fn replaying_a_human_value_does_not_take_over_a_pending_challenge()
         String::from_utf8_lossy(&prompt.stdout).contains("Round half to even."),
         "session B must still be told about session A's challenge"
     );
+    Ok(())
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .output()?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!("git {args:?}: {}", String::from_utf8_lossy(&out.stderr)).into())
+    }
+}
+
+/// A real repo `app` with linked worktrees: `app/.claude/worktrees/a` (nested) and `b` (beside it).
+struct WorktreeRepo {
+    _tmp: TempDir,
+    state: PathBuf,
+    main: PathBuf,
+    a: PathBuf,
+    b: PathBuf,
+    store: TopicStore,
+}
+
+impl WorktreeRepo {
+    fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let root = fs::canonicalize(tmp.path())?;
+        let main = root.join("app");
+        let a = main.join(".claude/worktrees/a");
+        let b = root.join("b");
+        fs::create_dir_all(&main)?;
+        git(&main, &["init", "-q", "-b", "main"])?;
+        git(&main, &["commit", "-q", "--allow-empty", "-m", "init"])?;
+        git(&main, &["worktree", "add", "-q", &a.to_string_lossy()])?;
+        git(&main, &["worktree", "add", "-q", &b.to_string_lossy()])?;
+        let state = root.join("state");
+        let store = TopicStore::open(&state.join("kvar.db"))?;
+        Ok(Self {
+            _tmp: tmp,
+            state,
+            main,
+            a,
+            b,
+            store,
+        })
+    }
+
+    fn cli(&self, dir: &Path, args: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
+        let out = run_kvar(&self.state, dir, args)?;
+        if out.status.success() {
+            Ok(String::from_utf8(out.stdout)?)
+        } else {
+            Err(format!("kvar {args:?}: {}", String::from_utf8_lossy(&out.stderr)).into())
+        }
+    }
+
+    fn agent_set(&self, dir: &Path, slot: &str, value: &str, session: &str) -> TestResult {
+        let topic = self
+            .store
+            .resolve_write_topic(dir, None, Some(slot))?
+            .ok_or("expected a write topic")?;
+        set_agent_rule(&self.store, &topic, slot, value, session)?;
+        Ok(())
+    }
+
+    fn prompt(&self, dir: &Path, session: &str) -> Result<String, Box<dyn std::error::Error>> {
+        let subs = self.store.resolve_topics_for_cwd(dir)?;
+        Ok(self
+            .store
+            .poll_for_prompt(&subs, session, "claude", &dir.to_string_lossy(), "go")?
+            .unwrap_or_default())
+    }
+
+    fn commit_guard(
+        &self,
+        dir: &Path,
+        session: &str,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let subs = self.store.resolve_topics_for_cwd(dir)?;
+        Ok(self
+            .store
+            .check_pre_commit(&subs, session, "claude", &dir.to_string_lossy(), &[])?
+            .unwrap_or_default())
+    }
+}
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+#[test]
+fn worktrees_keep_their_own_goals_and_share_rules() -> TestResult {
+    let r = WorktreeRepo::new()?;
+    r.cli(&r.main, &["set", "goal", "MAIN_GOAL"])?;
+    r.cli(&r.a, &["set", "goal", "GOAL_A"])?;
+    r.cli(&r.b, &["set", "goal", "GOAL_B"])?;
+    r.cli(&r.a, &["set", "rule:money", "RULE_FROM_A"])?;
+    for (dir, own) in [(&r.main, "MAIN_GOAL"), (&r.a, "GOAL_A"), (&r.b, "GOAL_B")] {
+        let briefing = r.prompt(dir, &format!("claude:{own}"))?;
+        let status = r.cli(dir, &["status"])?;
+        let json = r.cli(dir, &["status", "--json"])?;
+        for text in [&briefing, &status, &json] {
+            assert!(text.contains("RULE_FROM_A"), "{text}");
+            for goal in ["MAIN_GOAL", "GOAL_A", "GOAL_B"] {
+                assert_eq!(text.contains(goal), goal == own, "{goal} in {text}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rule_changed_in_one_worktree_holds_back_commits_everywhere_else_once() -> TestResult {
+    let r = WorktreeRepo::new()?;
+    r.agent_set(&r.main, "rule:money", "Use cents.", "claude:w")?;
+    r.prompt(&r.main, "claude:m")?;
+    r.prompt(&r.b, "claude:b")?;
+    r.agent_set(&r.a, "rule:money", "Use micro-cents.", "claude:w")?;
+    r.agent_set(&r.a, "decision:x", "PRIVATE_TO_A", "claude:w")?;
+    for (dir, session) in [(&r.main, "claude:m"), (&r.b, "claude:b")] {
+        let first = r.commit_guard(dir, session)?;
+        assert!(first.contains("Use micro-cents."), "{first}");
+        assert!(!first.contains("PRIVATE_TO_A"), "{first}");
+        assert_eq!(r.commit_guard(dir, session)?, "");
+        assert!(r.prompt(dir, session)?.contains("Use micro-cents."));
+        assert_eq!(r.prompt(dir, session)?, "");
+    }
+    Ok(())
+}
+
+#[test]
+fn moving_between_main_and_worktree_loses_nothing_and_repeats_no_known_rule() -> TestResult {
+    let r = WorktreeRepo::new()?;
+    r.agent_set(&r.main, "rule:known", "KNOWN_RULE", "claude:w")?;
+    assert!(r.prompt(&r.main, "claude:s")?.contains("KNOWN_RULE"));
+    assert_eq!(r.commit_guard(&r.a, "claude:s")?, "");
+    assert_eq!(r.prompt(&r.a, "claude:s")?, "");
+
+    r.agent_set(&r.main, "decision:x", "MAIN_DECISION", "claude:w")?;
+    r.agent_set(&r.main, "rule:new", "NEW_RULE", "claude:w")?;
+    let in_worktree = r.prompt(&r.a, "claude:s")?;
+    assert!(in_worktree.contains("NEW_RULE"));
+    assert!(!in_worktree.contains("MAIN_DECISION"));
+    assert!(r.prompt(&r.main, "claude:s")?.contains("MAIN_DECISION"));
+    Ok(())
+}
+
+#[test]
+fn rule_resolved_between_moves_is_reported_in_both_directions() -> TestResult {
+    let r = WorktreeRepo::new()?;
+    for (seen_in, moved_to, slot) in [(&r.a, &r.main, "rule:one"), (&r.main, &r.a, "rule:two")] {
+        let session = format!("claude:{slot}");
+        r.agent_set(&r.main, slot, "Temporary.", "claude:w")?;
+        assert!(r.prompt(seen_in, &session)?.contains(slot));
+        r.cli(
+            &r.main,
+            &["set", slot, "Temporary.", "--status", "resolved"],
+        )?;
+        let after = r.prompt(moved_to, &session)?;
+        assert!(after.contains(&format!("{slot} [resolved]")), "{after}");
+    }
+    Ok(())
+}
+
+#[test]
+fn worktree_topic_survives_a_move_and_starts_empty_after_recreation() -> TestResult {
+    let r = WorktreeRepo::new()?;
+    let topic = |dir: &Path| infer_auto_topic(dir).ok_or("expected a topic");
+    let before = topic(&r.b)?;
+    let moved = r.main.with_file_name("moved");
+    git(
+        &r.main,
+        &[
+            "worktree",
+            "move",
+            &r.b.to_string_lossy(),
+            &moved.to_string_lossy(),
+        ],
+    )?;
+    git(&moved, &["switch", "-q", "-c", "other"])?;
+    git(&moved, &["commit", "-q", "--allow-empty", "-m", "x"])?;
+    assert_eq!(topic(&moved)?, before);
+    git(&r.main, &["worktree", "remove", &moved.to_string_lossy()])?;
+    thread::sleep(std::time::Duration::from_millis(20));
+    git(
+        &r.main,
+        &["worktree", "add", "-q", &r.b.to_string_lossy(), "b"],
+    )?;
+    assert_ne!(topic(&r.b)?, before);
+    Ok(())
+}
+
+#[test]
+fn worktrees_of_a_bound_main_checkout_stay_separate_and_share_its_rules() -> TestResult {
+    let r = WorktreeRepo::new()?;
+    r.cli(&r.main, &["bind", "core:ro", "team"])?;
+    for dir in [&r.a, &r.b] {
+        r.cli(dir, &["set", "goal", &format!("goal {}", dir.display())])?;
+        let refused = run_kvar(&r.state, dir, &["set", "-t", "core", "rule:x", "no"])?;
+        assert!(!refused.status.success(), "core must stay read-only");
+        let own = infer_auto_topic(dir).ok_or("expected a topic")?;
+        assert!(
+            r.cli(dir, &["set", "-t", &own, "rule:money", "Use cents."])?
+                .starts_with("Set team ")
+        );
+    }
+    assert_ne!(infer_auto_topic(&r.a), infer_auto_topic(&r.b));
+    for dir in [&r.a, &r.b] {
+        let status = r.cli(dir, &["status"])?;
+        assert!(status.contains(&format!("goal {}", dir.display())));
+        assert_eq!(status.matches("GOAL").count(), 1, "{status}");
+        assert!(status.contains("Use cents."));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_worktree_with_its_own_binding_keeps_the_repo_rules() -> TestResult {
+    let r = WorktreeRepo::new()?;
+    r.cli(&r.main, &["set", "rule:money", "Use cents."])?;
+    for dir in [&r.a, &r.b] {
+        r.cli(dir, &["bind", "feature"])?;
+    }
+    r.cli(&r.a, &["set", "decision:x", "SHARED_BY_FEATURE"])?;
+    let b = r.prompt(&r.b, "claude:s")?;
+    assert!(
+        b.contains("SHARED_BY_FEATURE") && b.contains("Use cents."),
+        "{b}"
+    );
+    assert!(!r.prompt(&r.main, "claude:s")?.contains("SHARED_BY_FEATURE"));
+    Ok(())
+}
+
+#[test]
+fn a_human_resolves_a_rule_challenge_from_any_worktree() -> TestResult {
+    let r = WorktreeRepo::new()?;
+    r.cli(&r.main, &["set", "rule:money", "Use cents."])?;
+    r.agent_set(&r.a, "rule:money", "Use micro-cents.", "claude:w")?;
+    assert!(r.cli(&r.b, &["status"])?.contains("PENDING CHALLENGES"));
+    r.cli(&r.b, &["accept", "rule:money"])?;
+    assert!(r.cli(&r.main, &["status"])?.contains("Use micro-cents."));
+    r.agent_set(&r.a, "rule:money", "Use floats.", "claude:w")?;
+    r.cli(&r.a, &["dismiss", "rule:money"])?;
+    assert!(!r.cli(&r.main, &["status"])?.contains("Use floats."));
+    Ok(())
+}
+
+#[test]
+fn default_purge_never_leaves_its_checkout() -> TestResult {
+    let r = WorktreeRepo::new()?;
+    let set_all = || -> TestResult {
+        r.cli(&r.main, &["set", "rule:money", "Use cents."])?;
+        for dir in [&r.main, &r.a, &r.b] {
+            r.cli(dir, &["set", "goal", "GOAL_TEXT"])?;
+        }
+        Ok(())
+    };
+    set_all()?;
+    r.prompt(&r.a, "claude:s")?;
+    r.cli(&r.a, &["purge"])?;
+    let left = r.cli(&r.a, &["status"])?;
+    assert!(left.contains("Use cents.") && !left.contains("GOAL_TEXT"));
+    assert!(r.cli(&r.b, &["status"])?.contains("GOAL_TEXT"));
+
+    r.cli(&r.b, &["bind", "core:ro"])?;
+    assert!(!run_kvar(&r.state, &r.b, &["purge"])?.status.success());
+    r.cli(&r.b, &["unbind"])?;
+
+    r.cli(&r.main, &["purge"])?;
+    assert!(r.store.list_topics(true)?.is_empty());
+    set_all()?;
+    assert!(
+        r.prompt(&r.a, "claude:s")?.contains("Use cents."),
+        "purge must reset cursors"
+    );
+    Ok(())
+}
+
+#[test]
+fn bare_submodule_symlink_and_long_name_layouts_resolve() -> TestResult {
+    let r = WorktreeRepo::new()?;
+    let root = r.main.parent().ok_or("expected a parent")?.to_path_buf();
+    let topic = |dir: &Path| infer_auto_topic(dir).ok_or("expected a topic");
+
+    let bare = root.join("proj/.bare");
+    fs::create_dir_all(root.join("proj"))?;
+    git(
+        &root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            &r.main.to_string_lossy(),
+            &bare.to_string_lossy(),
+        ],
+    )?;
+    let (x, y) = (root.join("proj/x"), root.join("proj/y"));
+    git(
+        &bare,
+        &["worktree", "add", "-q", "-b", "x", &x.to_string_lossy()],
+    )?;
+    git(
+        &bare,
+        &["worktree", "add", "-q", "-b", "y", &y.to_string_lossy()],
+    )?;
+    r.cli(&x, &["set", "goal", "GOAL_X"])?;
+    r.cli(&x, &["set", "rule:money", "BARE_RULE"])?;
+    let status = r.cli(&y, &["status"])?;
+    assert!(status.contains("BARE_RULE") && !status.contains("GOAL_X"));
+
+    let main_url = r.main.to_string_lossy().into_owned();
+    let host = root.join("host");
+    fs::create_dir_all(&host)?;
+    git(&host, &["init", "-q"])?;
+    git(
+        &host,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            &main_url,
+            "sub",
+        ],
+    )?;
+    assert!(!topic(&host.join("sub"))?.contains("/wt-"));
+
+    #[cfg(unix)]
+    {
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&r.a, &link)?;
+        assert_eq!(topic(&link)?, topic(&r.a)?);
+    }
+
+    let long_repo = root.join("r".repeat(80));
+    let long_wt = root.join("w".repeat(80));
+    git(
+        &root,
+        &["clone", "-q", &main_url, &long_repo.to_string_lossy()],
+    )?;
+    git(
+        &long_repo,
+        &["worktree", "add", "-q", &long_wt.to_string_lossy()],
+    )?;
+    assert!(topic(&long_wt)?.contains("/wt-www"));
+    Ok(())
+}
+
+#[test]
+fn claude_hook_sends_mcp_writes_to_the_worktree_the_session_moved_into() -> TestResult {
+    let r = WorktreeRepo::new()?;
+    let payload = |tool: &str, input: Value| {
+        json!({
+            "session_id": "s", "cwd": r.a, "hook_event_name": "PreToolUse",
+            "tool_name": tool, "tool_input": input
+        })
+    };
+    let call = payload(
+        "mcp__kvar__context_set",
+        json!({ "slot": "decision:rounding", "value": "DECIDED_IN_A" }),
+    );
+    let out = run_hook_binary(&r.state, "claude", "pre-tool", &call)?;
+    let reply: Value = serde_json::from_slice(&out.stdout)?;
+    let hook = &reply["hookSpecificOutput"];
+    assert!(
+        hook.get("permissionDecision").is_none(),
+        "must not approve the call"
+    );
+    let input = &hook["updatedInput"];
+    assert_eq!(input["slot"], "decision:rounding");
+    assert_eq!(input["value"], "DECIDED_IN_A");
+
+    // The MCP server runs in the main checkout, as when Claude started there.
+    mcp_call(&r.state, &r.main, "session-a", "context_set", input)?;
+    assert!(r.cli(&r.a, &["status"])?.contains("DECIDED_IN_A"));
+    assert!(!r.cli(&r.main, &["status"])?.contains("DECIDED_IN_A"));
+    r.cli(&r.main, &["set", "rule:money", "Use cents."])?;
+    let sync = mcp_call(
+        &r.state,
+        &r.main,
+        "session-a",
+        "context_sync",
+        &json!({ "cwd": r.a }),
+    )?;
+    let text = sync["content"][0]["text"].as_str().ok_or("expected text")?;
+    assert!(
+        text.contains("DECIDED_IN_A") && text.contains("Use cents."),
+        "{text}"
+    );
+
+    for (tool, input) in [
+        ("mcp__other__context_set", json!({ "slot": "goal" })),
+        ("mcp__kvar__context_search", json!({ "query": "x" })),
+        (
+            "mcp__kvar__context_set",
+            json!({ "slot": "goal", "cwd": "/elsewhere" }),
+        ),
+    ] {
+        let out = run_hook_binary(&r.state, "claude", "pre-tool", &payload(tool, input))?;
+        assert_silent(&out, tool);
+    }
+    Ok(())
+}
+
+#[test]
+fn manually_named_topics_are_not_mistaken_for_worktree_topics() -> TestResult {
+    let r = WorktreeRepo::new()?;
+    let named = format!(
+        "{}/wt-archive",
+        infer_auto_topic(&r.main).ok_or("expected a topic")?
+    );
+    r.cli(&r.main, &["set", "goal", "MAIN_GOAL"])?;
+    r.cli(&r.main, &["set", "-t", &named, "rule:x", "PRIVATE"])?;
+    assert!(!r.cli(&r.main, &["status"])?.contains("PRIVATE"));
+    r.cli(&r.main, &["purge"])?;
+    assert!(
+        r.cli(&r.main, &["status", "-t", &named])?
+            .contains("PRIVATE")
+    );
+    Ok(())
+}
+
+#[test]
+fn read_only_in_either_checkout_wins_when_bindings_overlap() -> TestResult {
+    let r = WorktreeRepo::new()?;
+    r.cli(&r.main, &["bind", "x:ro", "y"])?;
+    r.cli(&r.a, &["bind", "x", "y:ro"])?;
+    for args in [
+        &["set", "rule:r", "v"][..],
+        &["set", "goal", "v"],
+        &["set", "-t", "x", "rule:r", "v"],
+        &["set", "-t", "y", "rule:r", "v"],
+        &["purge"],
+    ] {
+        let out = run_kvar(&r.state, &r.a, args)?;
+        assert!(!out.status.success(), "{args:?} must be refused");
+    }
+    Ok(())
+}
+
+#[test]
+fn rule_seen_only_in_a_guard_is_reported_when_it_ends() -> TestResult {
+    let r = WorktreeRepo::new()?;
+    r.cli(&r.main, &["set", "rule:x", "Old."])?;
+    assert!(r.commit_guard(&r.a, "claude:s")?.contains("rule:x"));
+    r.cli(&r.main, &["set", "rule:x", "Old.", "--status", "resolved"])?;
+    assert!(r.prompt(&r.a, "claude:s")?.contains("rule:x [resolved]"));
+    Ok(())
+}
+
+#[test]
+fn json_status_includes_rules_from_every_visible_topic() -> TestResult {
+    let r = WorktreeRepo::new()?;
+    r.cli(&r.main, &["bind", "y"])?;
+    r.cli(&r.a, &["bind", "x", "y"])?;
+    r.cli(&r.main, &["set", "rule:x", "SHARED"])?;
+    assert!(r.cli(&r.a, &["status", "--json"])?.contains("SHARED"));
+    Ok(())
+}
+
+#[test]
+fn worktree_deltas_stay_in_budget_and_hide_main_checkout_activity() -> TestResult {
+    let r = WorktreeRepo::new()?;
+    r.cli(&r.a, &["set", "goal", "GOAL_A"])?;
+    r.cli(&r.main, &["set", "rule:x", "Start."])?;
+    r.prompt(&r.a, "claude:s")?;
+    r.store.record_file_touches(
+        &r.store.resolve_topics_for_cwd(&r.main)?,
+        "claude:m",
+        "claude",
+        &r.main.to_string_lossy(),
+        &[FileTouch {
+            path: "only.rs".into(),
+            op: "edit".into(),
+        }],
+    )?;
+    let long = "z".repeat(240);
+    for i in 1..=8 {
+        r.agent_set(
+            &r.a,
+            &format!("decision:d{i}"),
+            &format!("D{i}_ {long}"),
+            "claude:w",
+        )?;
+    }
+    r.agent_set(&r.main, "rule:x", &format!("NEW_RULE {long}"), "claude:w")?;
+
+    let mut delivered = String::new();
+    for _ in 0..10 {
+        let delta = r.prompt(&r.a, "claude:s")?;
+        assert!(delta.len() <= 2_400, "{} bytes", delta.len());
+        assert!(!delta.contains("only.rs"), "{delta}");
+        delivered.push_str(&delta);
+    }
+    assert!(delivered.contains("NEW_RULE"));
+    for i in 1..=8 {
+        assert!(
+            delivered.contains(&format!("D{i}_")),
+            "decision {i} missing"
+        );
+    }
     Ok(())
 }

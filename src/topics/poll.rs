@@ -16,7 +16,7 @@ use super::store::{
 use super::{
     ACTIVE_EDIT_WINDOW_SECS, BootstrapPacket, DEFAULT_RECALL_HITS, DEFAULT_RECENT_TURNS,
     FileConflict, MAX_COMMIT_GUARD_PATHS, MAX_DELTA_ENTRIES, SessionPresence, StateSlot,
-    SubscriptionMode, TopicEntry, TopicError, TopicSubscription,
+    SubscriptionView, TopicEntry, TopicError, TopicSubscription,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +53,7 @@ pub(super) struct PollContext<'a> {
 
 pub(super) struct PromptCommit {
     pub(super) topic: String,
+    pub(super) cursor_key: String,
     pub(super) last_seen_seq: i64,
     pub(super) bootstrapped: bool,
     pub(super) conflict_acks: Vec<(String, i64)>,
@@ -131,6 +132,7 @@ pub(super) struct SourcedDeltaItem {
 
 pub(super) struct DeltaPlan {
     pub(super) topic: String,
+    pub(super) view: SubscriptionView,
     pub(super) from_seq: i64,
     pub(super) to_seq: i64,
     pub(super) conflicts: Vec<FileConflict>,
@@ -159,41 +161,105 @@ pub(super) fn plan_single_topic_tx(
         return Ok(SingleTopicPlan::None(None));
     }
 
-    let session_row: Option<(i64, i64)> = conn
-        .query_row(
-            "SELECT last_seen_seq, bootstrapped FROM topic_sessions
-             WHERE session_id = ?1 AND topic = ?2",
-            params![ctx.session_id, topic],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let (last_seen_seq, bootstrapped) = session_row.unwrap_or((0, 0));
+    let cursor = load_cursor_tx(conn, ctx.session_id, &topic, sub.view)?;
     let latest_seq = current_max_seq(conn, &topic)?;
 
-    if bootstrapped == 0 {
-        return plan_bootstrap_tx(conn, &topic, sub.mode, ctx, latest_seq);
+    if !cursor.bootstrapped {
+        return plan_bootstrap_tx(conn, &topic, sub, ctx, latest_seq);
     }
-    plan_delta_tx(conn, &topic, ctx, last_seen_seq, latest_seq, delta_budget)
+    plan_delta_tx(
+        conn,
+        &topic,
+        sub.view,
+        ctx,
+        cursor.last_seen_seq,
+        latest_seq,
+        delta_budget,
+    )
+}
+
+struct Cursor {
+    last_seen_seq: i64,
+    last_pre_edit_seq: i64,
+    bootstrapped: bool,
+}
+
+/// The rules view also counts what the session saw in the full topic, so entering a worktree repeats nothing.
+/// The full view ignores the rules cursor, which says nothing about decisions and turns.
+fn load_cursor_tx(
+    conn: &Connection,
+    session_id: &str,
+    topic: &str,
+    view: SubscriptionView,
+) -> Result<Cursor, rusqlite::Error> {
+    conn.query_row(
+        "SELECT COALESCE(MAX(last_seen_seq), 0), COALESCE(MAX(last_pre_edit_seq), 0), COALESCE(MAX(bootstrapped), 0)
+         FROM topic_sessions
+         WHERE session_id = ?1 AND (topic = ?2 OR (?3 AND topic = ?4))",
+        params![
+            session_id,
+            view.cursor_key(topic),
+            view.rules_only(),
+            topic
+        ],
+        |r| {
+            Ok(Cursor {
+                last_seen_seq: r.get(0)?,
+                last_pre_edit_seq: r.get(1)?,
+                bootstrapped: r.get(2)?,
+            })
+        },
+    )
+}
+
+/// Rules that ended since this session saw them, in a worktree or a guard. A bootstrap lists only active slots.
+fn render_ended_rules_tx(
+    conn: &Connection,
+    topic: &str,
+    session_id: &str,
+) -> Result<String, TopicError> {
+    let view = SubscriptionView::Rules;
+    let seen = load_cursor_tx(conn, session_id, topic, view)?;
+    let cursor_seq = seen.last_seen_seq.max(seen.last_pre_edit_seq);
+    if cursor_seq == 0 {
+        return Ok(String::new());
+    }
+    let mut invalidated = Vec::new();
+    let mut updates = Vec::new();
+    for key in load_unseen_state_keys_tx(conn, topic, view, cursor_seq, session_id)? {
+        match classify_slot_change_tx(conn, topic, &key, cursor_seq, false)? {
+            Some(DeltaItem::Invalidated(inv)) if inv.status != "active" => invalidated.push(inv),
+            Some(DeltaItem::NewState(slot)) if slot.status != "active" => updates.push(slot),
+            _ => {}
+        }
+    }
+    let mut out = String::new();
+    append_invalidated_section(&mut out, &invalidated);
+    append_new_state_section(&mut out, &updates);
+    Ok(out)
 }
 
 fn plan_bootstrap_tx(
     conn: &Connection,
     topic: &str,
-    mode: SubscriptionMode,
+    sub: &TopicSubscription,
     ctx: &PollContext<'_>,
     latest_seq: i64,
 ) -> Result<SingleTopicPlan, TopicError> {
     let packet = build_bootstrap_packet_tx(
         conn,
         topic,
+        sub.view,
         ctx.session_id,
         ctx.checkout_root,
         ctx.user_prompt,
         ctx.now,
     )?;
+    let ended_rules = render_ended_rules_tx(conn, topic, ctx.session_id)?;
     let acks = conflict_acks(&packet.conflicts);
     let commit = PromptCommit {
         topic: topic.to_string(),
+        cursor_key: sub.view.cursor_key(topic),
         last_seen_seq: latest_seq,
         bootstrapped: true,
         conflict_acks: acks,
@@ -202,9 +268,14 @@ fn plan_bootstrap_tx(
         || !packet.state.is_empty()
         || !packet.active_siblings.is_empty()
         || !packet.recent_entries.is_empty()
-        || !packet.recalled_entries.is_empty();
+        || !packet.recalled_entries.is_empty()
+        || !ended_rules.is_empty();
     if has_signal {
-        let rendered = render_bootstrap_markdown(&packet, mode, ctx.now);
+        let mut rendered = render_bootstrap_markdown(&packet, sub.mode, sub.view, ctx.now);
+        if !ended_rules.is_empty() {
+            rendered.push('\n');
+            rendered.push_str(ended_rules.trim_end());
+        }
         return Ok(SingleTopicPlan::Bootstrap(rendered, commit));
     }
     Ok(SingleTopicPlan::None(Some(commit)))
@@ -213,6 +284,7 @@ fn plan_bootstrap_tx(
 fn plan_delta_tx(
     conn: &Connection,
     topic: &str,
+    view: SubscriptionView,
     ctx: &PollContext<'_>,
     last_seen_seq: i64,
     latest_seq: i64,
@@ -225,6 +297,7 @@ fn plan_delta_tx(
     let fetched = load_unseen_entries_tx(
         conn,
         topic,
+        view,
         last_seen_seq,
         ctx.session_id,
         MAX_DELTA_ENTRIES + 1,
@@ -239,6 +312,7 @@ fn plan_delta_tx(
     if window.is_empty() && conflicts.is_empty() {
         let commit = PromptCommit {
             topic: topic.to_string(),
+            cursor_key: view.cursor_key(topic),
             last_seen_seq: latest_seq,
             bootstrapped: true,
             conflict_acks: Vec::new(),
@@ -255,6 +329,7 @@ fn plan_delta_tx(
         };
         let commit = PromptCommit {
             topic: topic.to_string(),
+            cursor_key: view.cursor_key(topic),
             last_seen_seq: adv,
             bootstrapped: true,
             conflict_acks: Vec::new(),
@@ -262,7 +337,11 @@ fn plan_delta_tx(
         return Ok(SingleTopicPlan::None(Some(commit)));
     }
 
-    let active_siblings = load_active_siblings_tx(conn, topic, ctx.session_id, ctx.now)?;
+    let active_siblings = if view.rules_only() {
+        Vec::new()
+    } else {
+        load_active_siblings_tx(conn, topic, ctx.session_id, ctx.now)?
+    };
     let to_seq = if has_more_unfetched {
         window.last().map_or(last_seen_seq, |e| e.seq)
     } else {
@@ -271,6 +350,7 @@ fn plan_delta_tx(
     let acks = conflict_acks(&conflicts);
     let plan = DeltaPlan {
         topic: topic.to_string(),
+        view,
         from_seq: last_seen_seq,
         to_seq,
         conflicts,
@@ -278,9 +358,13 @@ fn plan_delta_tx(
         has_more_unfetched,
         active_siblings,
     };
-    let (rendered, delivered_seq) = render_delta_budgeted(&plan, delta_budget, ctx.now);
+    let Some((rendered, delivered_seq)) = render_delta_budgeted(&plan, delta_budget, ctx.now)
+    else {
+        return Ok(SingleTopicPlan::None(None));
+    };
     let commit = PromptCommit {
         topic: topic.to_string(),
+        cursor_key: view.cursor_key(topic),
         last_seen_seq: delivered_seq,
         bootstrapped: true,
         conflict_acks: acks,
@@ -393,7 +477,7 @@ pub(super) fn commit_prompt_commits_tx(
                 last_active_at = excluded.last_active_at",
             params![
                 ctx.session_id,
-                c.topic,
+                c.cursor_key,
                 ctx.harness,
                 ctx.cwd,
                 ctx.branch,
@@ -415,6 +499,7 @@ pub(super) fn commit_prompt_commits_tx(
 
 pub(super) struct PreEditPending {
     pub(super) topic: String,
+    pub(super) cursor_key: String,
     pub(super) conflict_acks: Vec<(String, i64)>,
     pub(super) new_pre_edit_seq: i64,
     pub(super) drift_commits: Vec<DriftCommit>,
@@ -443,16 +528,8 @@ pub(super) fn scan_pre_edit_topic(
     if active.as_deref() != Some("active") {
         return Ok(None);
     }
-    let session_row: Option<(i64, i64)> = conn
-        .query_row(
-            "SELECT last_seen_seq, last_pre_edit_seq FROM topic_sessions
-             WHERE session_id = ?1 AND topic = ?2",
-            params![session_id, topic],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let (last_seen_seq, last_pre_edit_seq) = session_row.unwrap_or((0, 0));
-    let warn_cursor = last_seen_seq.max(last_pre_edit_seq);
+    let cursor = load_cursor_tx(conn, session_id, &topic, sub.view)?;
+    let warn_cursor = cursor.last_seen_seq.max(cursor.last_pre_edit_seq);
 
     let commit_paths;
     let edit_paths = match guard {
@@ -477,7 +554,7 @@ pub(super) fn scan_pre_edit_topic(
         precomputed_hashes,
     )?;
 
-    let changed_keys = load_unseen_state_keys_tx(conn, &topic, warn_cursor, session_id)?;
+    let changed_keys = load_unseen_state_keys_tx(conn, &topic, sub.view, warn_cursor, session_id)?;
     let mut invalidated = Vec::new();
     let mut challenges = Vec::new();
     let mut high_updates = Vec::new();
@@ -511,6 +588,7 @@ pub(super) fn scan_pre_edit_topic(
     append_new_state_section(&mut out, &high_updates);
 
     Ok(Some(PreEditPending {
+        cursor_key: sub.view.cursor_key(&topic),
         topic,
         conflict_acks: conflict_acks(&conflicts),
         new_pre_edit_seq: max_state_seq,
@@ -568,7 +646,7 @@ pub(super) fn commit_pre_edit_pending_tx(
                 last_active_at = excluded.last_active_at",
             params![
                 sess.session_id,
-                p.topic,
+                p.cursor_key,
                 sess.harness,
                 sess.cwd,
                 sess.branch,
@@ -822,18 +900,30 @@ fn lookup_prior_slot_value_tx(
 pub(super) fn build_bootstrap_packet_tx(
     conn: &Connection,
     topic: &str,
+    view: SubscriptionView,
     self_session: &str,
     checkout_root: &str,
     user_prompt: &str,
     now: i64,
 ) -> Result<BootstrapPacket, TopicError> {
     let latest_seq = current_max_seq(conn, topic)?;
+    let state = load_active_state_tx(conn, topic, view)?;
+    if view.rules_only() {
+        return Ok(BootstrapPacket {
+            topic: topic.to_string(),
+            latest_seq,
+            conflicts: Vec::new(),
+            state,
+            active_siblings: Vec::new(),
+            recent_entries: Vec::new(),
+            recalled_entries: Vec::new(),
+        });
+    }
     let conflicts = if self_session.is_empty() || checkout_root.is_empty() {
         Vec::new()
     } else {
         detect_conflicts_tx(conn, topic, self_session, checkout_root, now)?
     };
-    let state = load_active_state_tx(conn, topic)?;
     let active_siblings = load_active_siblings_tx(conn, topic, self_session, now)?;
     let recent_entries = load_recent_turns_tx(conn, topic, DEFAULT_RECENT_TURNS)?;
     let recent_seqs: HashSet<i64> = recent_entries.iter().map(|e| e.seq).collect();
